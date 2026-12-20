@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { Telegram } from 'telegraf';
 import { BotDatabase } from '../src/db.js';
 import { createTelegramBot } from '../src/bot.js';
+import { buildAppsListKeyboard, formatCompactDate } from '../src/bot/formatters.js';
 import { buildJobKey } from '../src/jobScraper.js';
 
 function createTestHarness({ allowedChatIds = new Set(), matcher = null } = {}) {
@@ -372,4 +373,26 @@ test('E2E Telegram: document uploads (oversized, CSV import, CV TXT) and notific
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('UI formatters: timezone-aware formatCompactDate and wrapped filter chips', () => {
+  // 2026-12-20 00:30 WIB == 2026-12-19 17:30 UTC
+  const nowMs = Date.parse('2026-12-19T17:30:00.000Z');
+  assert.equal(formatCompactDate('2026-12-19T17:10:00.000Z', 7, nowMs), 'Hari ini');
+  assert.equal(formatCompactDate('2026-12-19T16:59:00.000Z', 7, nowMs), 'Kemarin'); // 23:59 WIB previous day
+  assert.equal(formatCompactDate('2026-12-19T16:59:00.000Z', 0, nowMs), 'Hari ini'); // same UTC day
+
+  // All 5 active statuses + "Semua" must be rendered across 2 rows (max 4 per row)
+  const keyboard = buildAppsListKeyboard([], null, 1, 1, {
+    applied: 10,
+    screening: 2,
+    test: 1,
+    interview: 3,
+    rejected: 6,
+  });
+  const chipRows = keyboard.inline_keyboard;
+  assert.equal(chipRows.length, 2);
+  assert.equal(chipRows[0].length, 4);
+  assert.equal(chipRows[1].length, 2);
+  assert.equal(chipRows[1][1].callback_data, 'appspage:rejected:1');
 });

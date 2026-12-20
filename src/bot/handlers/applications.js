@@ -49,6 +49,7 @@ export function registerApplicationHandlers(bot, { db, matcher, pendingEdits, tz
       page: safePage,
       totalPages,
       totalCount,
+      offsetHours: tzOffset,
     });
     const extra = {
       parse_mode: 'HTML',

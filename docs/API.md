@@ -87,6 +87,11 @@ All payloads stay within Telegram's 64-byte `callback_data` limit.
 | `appspage:<status\|all>:<page>` | Pagination buttons | Edits `/apps` message to show the requested page. |
 | `appdel:<appId>` | `Hapus` button | Displays delete confirmation prompt. |
 | `appdelconfirm:<appId>` | `Ya, Hapus` button | Deletes the application and clears any pending edit. |
+| `nav:check` | Main menu button | Runs the `/check` job scan flow. |
+| `nav:sources` | Main menu button | Displays monitored URLs with health badges (`🟢`/`🟡`/`🔴`/`⚪`). |
+| `nav:filters` | Main menu button | Displays active keyword filters, AI preferences, and follow-up setting. |
+| `nav:status` | Main menu button | Displays the bot status dashboard and application funnel summary. |
+| `nav:reminders` | Main menu button | Lists upcoming reminders and active follow-up interval. |
 
 ---
 

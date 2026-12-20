@@ -86,16 +86,19 @@ export function formatShortDate(iso) {
 
 const MONTH_SHORT_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
 
-export function formatCompactDate(iso) {
+export function formatCompactDate(iso, offsetHours = 7, nowMs = Date.now()) {
   if (!iso) return '-';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return formatShortDate(iso);
-  const now = new Date();
-  const diffDays = Math.floor((now.setUTCHours(0, 0, 0, 0) - new Date(date).setUTCHours(0, 0, 0, 0)) / 86_400_000);
+  const offsetMs = offsetHours * 60 * 60 * 1000;
+  const nowLocalDay = Math.floor((nowMs + offsetMs) / 86_400_000);
+  const dateLocalDay = Math.floor((date.getTime() + offsetMs) / 86_400_000);
+  const diffDays = nowLocalDay - dateLocalDay;
   if (diffDays === 0) return 'Hari ini';
   if (diffDays === 1) return 'Kemarin';
   if (diffDays > 1 && diffDays < 7) return `${diffDays} hari lalu`;
-  return `${date.getUTCDate()} ${MONTH_SHORT_ID[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+  const local = new Date(date.getTime() + offsetMs);
+  return `${local.getUTCDate()} ${MONTH_SHORT_ID[local.getUTCMonth()]} ${local.getUTCFullYear()}`;
 }
 
 export function formatScoreBar(score, segments = 5) {
@@ -175,7 +178,7 @@ export function formatApplicationDetail(app, offsetHours = 7) {
     infoLines.push(`Skor: <code>${formatScoreBar(app.match_score)}</code> <b>${app.match_score}/100</b>`);
   }
   infoLines.push(`Status: <b>${escapeHtml(meta.label)}</b>`);
-  infoLines.push(`Apply: ${escapeHtml(formatShortDate(app.applied_at))} · Update: ${escapeHtml(formatCompactDate(app.updated_at))}`);
+  infoLines.push(`Apply: ${escapeHtml(formatShortDate(app.applied_at))} · Update: ${escapeHtml(formatCompactDate(app.updated_at, offsetHours))}`);
   lines.push('', ...infoLines);
 
   if (app.reminder_at && !app.reminder_sent) {
@@ -192,7 +195,7 @@ export function formatApplicationList(
   apps,
   statusFilter = null,
   counts = {},
-  { page = 1, totalPages = 1, totalCount = null } = {}
+  { page = 1, totalPages = 1, totalCount = null, offsetHours = 7 } = {}
 ) {
   const countLabel = totalCount !== null ? ` (${totalCount})` : '';
   const title = statusFilter
@@ -226,7 +229,7 @@ export function formatApplicationList(
     const companyText = app.company ? ` — ${escapeHtml(truncate(app.company, 50))}` : '';
     const remBadge = app.reminder_at && !app.reminder_sent ? ' ⏰' : '';
     lines.push(
-      `<b>[${app.id}]</b> ${meta.emoji} ${escapeHtml(truncate(app.title, 70))}${companyText}${remBadge}\n<i>${escapeHtml(meta.label)} · ${escapeHtml(formatCompactDate(app.updated_at))}</i>`
+      `<b>[${app.id}]</b> ${meta.emoji} ${escapeHtml(truncate(app.title, 70))}${companyText}${remBadge}\n<i>${escapeHtml(meta.label)} · ${escapeHtml(formatCompactDate(app.updated_at, offsetHours))}</i>`
     );
   }
 
@@ -293,20 +296,22 @@ export function buildDeleteConfirmKeyboard(appId) {
 export function buildAppsListKeyboard(apps, statusFilter, page, totalPages, counts = {}) {
   const rows = [];
 
-  // Status filter chips row (shows "Semua" plus active statuses that have rows)
+  // Status filter chips (wraps cleanly across rows, up to 4 buttons per row, no active statuses hidden)
   const chipKeys = ['applied', 'screening', 'test', 'interview', 'offer', 'rejected', 'withdrawn'].filter(
     (k) => (counts[k] || 0) > 0 || k === statusFilter
   );
   if (chipKeys.length > 0) {
-    const chips = [
+    const allChips = [
       Markup.button.callback(statusFilter ? 'Semua' : '✓ Semua', 'appspage:all:1'),
-      ...chipKeys.slice(0, 3).map((k) => {
+      ...chipKeys.map((k) => {
         const meta = APPLICATION_STATUSES[k];
         const label = statusFilter === k ? `✓ ${meta.label}` : `${meta.emoji} ${counts[k] || 0}`;
         return Markup.button.callback(label, `appspage:${k}:1`);
       }),
     ];
-    rows.push(chips);
+    for (let i = 0; i < allChips.length; i += 4) {
+      rows.push(allChips.slice(i, i + 4));
+    }
   }
 
   const quickApps = apps.slice(0, APPS_PAGE_SIZE);

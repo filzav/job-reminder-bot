@@ -167,7 +167,7 @@ ${pageDigest}`;
     return Array.isArray(parsed) ? parsed : [];
   }
 
-  async evaluateMatch(cvText, job, threshold = 70) {
+  async evaluateMatch(cvText, job, threshold = 70, preferences = '') {
     const jobContext = [
       `Judul Posisi: ${job.title}`,
       job.company ? `Perusahaan: ${job.company}` : '',
@@ -178,8 +178,12 @@ ${pageDigest}`;
       .filter(Boolean)
       .join('\n');
 
+    const prefsSection = String(preferences || '').trim()
+      ? `\n\n=== PREFERENSI TAMBAHAN KANDIDAT ===\n${String(preferences).trim().slice(0, 1_500)}\nPertimbangkan preferensi lokasi, visa sponsorship, remote, atau level senioritas di atas dalam penilaian skor.`
+      : '';
+
     const prompt = `Kamu adalah career advisor & recruiter AI. Bandingkan CV kandidat dengan lowongan kerja berikut secara objektif.
-Berikan skor kecocokan 0 sampai 100 berdasarkan kesesuaian role, skill teknis/non-teknis, dan level pengalaman.
+Berikan skor kecocokan 0 sampai 100 berdasarkan kesesuaian role, skill teknis/non-teknis, level pengalaman, dan preferensi kandidat (jika ada).
 Panduan skor:
 - 85-100: Sangat cocok (skill & pengalaman kuat sesuai kebutuhan utama)
 - 70-84: Cocok (mayoritas skill & role relevan, ada sedikit gap minor)
@@ -189,7 +193,7 @@ Panduan skor:
 Gunakan Bahasa Indonesia yang ringkas dan jelas untuk summary, matchingPoints, dan missingSkills.
 
 === CV KANDIDAT ===
-${cvText.slice(0, 12_000)}
+${cvText.slice(0, 12_000)}${prefsSection}
 
 === LOWONGAN KERJA ===
 ${jobContext.slice(0, 8_000)}`;
@@ -241,5 +245,44 @@ ${jobContext.slice(0, 8_000)}`;
         ? parsed.missingSkills.slice(0, 3).map(String)
         : [],
     };
+  }
+
+  async draftCoverLetter(cvText, job, preferences = '') {
+    const jobContext = [
+      `Posisi: ${job.title}`,
+      job.company ? `Perusahaan: ${job.company}` : '',
+      job.location ? `Lokasi: ${job.location}` : '',
+      job.url ? `URL: ${job.url}` : '',
+      job.description ? `Deskripsi:\n${job.description}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const prefsLine = String(preferences || '').trim()
+      ? `\nPreferensi kandidat: ${String(preferences).trim().slice(0, 800)}`
+      : '';
+
+    const prompt = `Kamu adalah career coach berpengalaman. Buatkan draft cover letter singkat & natural yang siap dikirim (maksimal 220 kata) untuk melamar lowongan berikut berdasarkan CV kandidat.
+Aturan:
+- Ikuti bahasa lowongan (gunakan Bahasa Inggris jika posisi/lokasi/deskripsi berbahasa Inggris atau luar negeri; gunakan Bahasa Indonesia jika lokal).
+- Tonjolkan 2–3 pencapaian atau skill paling relevan dari CV — JANGAN mengarang pengalaman yang tidak ada di CV.
+- Jangan pakai placeholder berlebihan; cukup pakai [Your Name] / [Nama] jika nama tidak jelas di CV.
+- Langsung tulis isi pesan tanpa kalimat pembuka meta.
+
+=== CV KANDIDAT ===
+${cvText.slice(0, 12_000)}${prefsLine}
+
+=== TARGET LOWONGAN ===
+${jobContext.slice(0, 6_000)}`;
+
+    const response = await this._generateWithRetry({
+      model: this.model,
+      contents: prompt,
+      config: {
+        temperature: 0.4,
+      },
+    });
+
+    return (response.text || '').trim();
   }
 }

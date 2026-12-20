@@ -7,6 +7,34 @@ import {
 import { GeminiQuotaExhaustedError } from './matcher.js';
 
 const runningUsers = new Set();
+const SOURCE_ERROR_ALERT_THRESHOLD = 3;
+
+export function parseKeywordList(csv) {
+  return String(csv || '')
+    .split(',')
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+export function matchesKeywordFilters(job, includeCsv = '', excludeCsv = '') {
+  const includeList = parseKeywordList(includeCsv);
+  const excludeList = parseKeywordList(excludeCsv);
+
+  const titleText = String(job?.title || '').toLowerCase();
+  const combinedText = `${titleText} ${String(job?.description || '').toLowerCase()} ${String(job?.location || '').toLowerCase()}`;
+
+  // Check exclude keywords against title to avoid false rejections from descriptions
+  // (e.g. "work with designers and sales team")
+  if (excludeList.length > 0 && excludeList.some((kw) => titleText.includes(kw))) {
+    return { allowed: false, reason: 'excluded' };
+  }
+
+  if (includeList.length > 0 && !includeList.some((kw) => combinedText.includes(kw))) {
+    return { allowed: false, reason: 'missing_include' };
+  }
+
+  return { allowed: true, reason: null };
+}
 
 export async function checkUserJobs(
   chatId,
@@ -14,6 +42,7 @@ export async function checkUserJobs(
     db,
     matcher,
     notify,
+    notifySourceError = null,
     maxJobsPerSource = 15,
     scraper = scrapeJobsFromSource,
     detailFetcher = fetchJobDetailText,
@@ -41,6 +70,7 @@ export async function checkUserJobs(
     sourceErrors: [],
     notifyErrors: [],
     newJobsEvaluated: 0,
+    filteredOutCount: 0,
     matchesFound: 0,
     quotaExhausted: false,
   };
@@ -66,8 +96,22 @@ export async function checkUserJobs(
           break outer;
         }
         const message = err?.message || String(err);
-        db.updateSourceStatus(source.id, { error: message });
+        const updatedSource = db.updateSourceStatus(source.id, { error: message });
         summary.sourceErrors.push({ url: source.url, error: message });
+
+        if (
+          typeof notifySourceError === 'function' &&
+          updatedSource &&
+          updatedSource.consecutive_errors >= SOURCE_ERROR_ALERT_THRESHOLD &&
+          !updatedSource.error_alerted
+        ) {
+          try {
+            await notifySourceError(id, updatedSource, message);
+            db.markSourceErrorAlerted(source.id);
+          } catch (alertErr) {
+            console.error('[Monitor] Gagal kirim alert sumber error:', alertErr.message);
+          }
+        }
         continue;
       }
 
@@ -78,6 +122,26 @@ export async function checkUserJobs(
       for (const job of scraped.jobs || []) {
         const jobKey = buildJobKey(source.url, job, finalUrl);
         if (db.isJobSeen(id, jobKey)) {
+          continue;
+        }
+
+        // Pre-filter before fetching details or spending Gemini quota
+        const filterCheck = matchesKeywordFilters(
+          job,
+          user.include_keywords,
+          user.exclude_keywords
+        );
+        if (!filterCheck.allowed) {
+          summary.filteredOutCount += 1;
+          db.markJobSeen(id, {
+            sourceId: source.id,
+            jobKey,
+            title: job.title,
+            company: job.company,
+            url: job.url,
+            matchScore: null,
+            notified: false,
+          });
           continue;
         }
 
@@ -100,7 +164,8 @@ export async function checkUserJobs(
           evaluation = await matcher.evaluateMatch(
             user.cv_text,
             enrichedJob,
-            user.match_threshold
+            user.match_threshold,
+            user.preferences || ''
           );
         } catch (err) {
           if (err instanceof GeminiQuotaExhaustedError) {
@@ -145,7 +210,13 @@ export async function checkUserJobs(
   return summary;
 }
 
-export async function runScheduledCheckAllUsers({ db, matcher, notify, maxJobsPerSource }) {
+export async function runScheduledCheckAllUsers({
+  db,
+  matcher,
+  notify,
+  notifySourceError = null,
+  maxJobsPerSource,
+}) {
   const users = db.getAllActiveUsers();
   const results = [];
   for (const user of users) {
@@ -153,6 +224,7 @@ export async function runScheduledCheckAllUsers({ db, matcher, notify, maxJobsPe
       db,
       matcher,
       notify,
+      notifySourceError,
       maxJobsPerSource,
     });
     results.push({ chatId: user.chat_id, ...res });
@@ -162,4 +234,36 @@ export async function runScheduledCheckAllUsers({ db, matcher, notify, maxJobsPe
     }
   }
   return results;
+}
+
+export async function checkDueReminders({
+  db,
+  notifyReminder,
+  nowIso = new Date().toISOString(),
+}) {
+  const result = { customSent: 0, followupSent: 0, errors: 0 };
+
+  for (const app of db.getDueCustomReminders(nowIso)) {
+    try {
+      await notifyReminder(app.chat_id, app, 'custom');
+      db.markReminderSent(app.id);
+      result.customSent += 1;
+    } catch (err) {
+      result.errors += 1;
+      console.error(`[Reminder] Gagal kirim reminder lamaran #${app.id}:`, err.message);
+    }
+  }
+
+  for (const app of db.getDueFollowupApplications(nowIso)) {
+    try {
+      await notifyReminder(app.chat_id, app, 'followup');
+      db.markFollowupReminded(app.id, nowIso);
+      result.followupSent += 1;
+    } catch (err) {
+      result.errors += 1;
+      console.error(`[Reminder] Gagal kirim follow-up lamaran #${app.id}:`, err.message);
+    }
+  }
+
+  return result;
 }

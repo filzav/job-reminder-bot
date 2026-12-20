@@ -1,9 +1,45 @@
 import { Telegraf, Markup } from 'telegraf';
 import { parseCvBuffer, normalizeText } from './cvParser.js';
 import { checkUserJobs } from './monitor.js';
+import { GeminiQuotaExhaustedError } from './matcher.js';
+import {
+  parseBatchPipeLines,
+  parseCsvRecords,
+  serializeApplicationsCsv,
+} from './csvUtils.js';
 
 const MAX_CV_BYTES = 10 * 1024 * 1024;
 const MAX_TELEGRAM_MSG_LEN = 4000;
+export const APPS_PAGE_SIZE = 10;
+
+export const BOT_COMMANDS = [
+  { command: 'start', description: 'Mulai & panduan singkat bot' },
+  { command: 'check', description: 'Scan & cocokkan lowongan sekarang' },
+  { command: 'status', description: 'Status & statistik bot' },
+  { command: 'cv', description: 'Lihat ringkasan CV tersimpan' },
+  { command: 'addurl', description: 'Tambah URL job board / RSS / API' },
+  { command: 'listurl', description: 'Lihat daftar URL dipantau' },
+  { command: 'delurl', description: 'Hapus URL berdasarkan ID' },
+  { command: 'filters', description: 'Lihat filter keyword & preferensi' },
+  { command: 'filterinclude', description: 'Atur keyword wajib (pisahkan koma)' },
+  { command: 'filterexclude', description: 'Atur keyword diabaikan (pisahkan koma)' },
+  { command: 'prefs', description: 'Atur preferensi lokasi/visa/remote' },
+  { command: 'threshold', description: 'Atur skor minimal notif (0-100)' },
+  { command: 'apply', description: 'Catat lamaran manual' },
+  { command: 'apps', description: 'Daftar lamaran (halaman & filter)' },
+  { command: 'app', description: 'Detail & kelola 1 lamaran' },
+  { command: 'searchapp', description: 'Cari lamaran tersimpan' },
+  { command: 'editapp', description: 'Edit field lamaran' },
+  { command: 'appstatus', description: 'Update status lamaran' },
+  { command: 'appnote', description: 'Update catatan lamaran' },
+  { command: 'remindapp', description: 'Atur pengingat interview/follow-up' },
+  { command: 'reminders', description: 'Lihat daftar pengingat aktif' },
+  { command: 'followupdays', description: 'Atur hari auto follow-up (0=mati)' },
+  { command: 'importapps', description: 'Import batch lamaran (teks/CSV)' },
+  { command: 'exportapps', description: 'Export semua lamaran ke CSV' },
+  { command: 'delapp', description: 'Hapus lamaran berdasarkan ID' },
+  { command: 'help', description: 'Lihat panduan lengkap semua perintah' },
+];
 
 export const APPLICATION_STATUSES = {
   applied: { label: 'Applied', emoji: '📨' },
@@ -146,6 +182,42 @@ function applyApplicationFieldEdit(db, chatId, appId, field, rawValue) {
   return { application: updated };
 }
 
+export function parseReminderDateTime(input) {
+  const trimmed = String(input || '').trim();
+  const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?$/);
+  if (!match) return null;
+
+  const [, year, month, day, hour = '09', minute = '00'] = match;
+  const isoWithOffset = `${year}-${month}-${day}T${hour}:${minute}:00+07:00`;
+  const parsed = new Date(isoWithOffset);
+  if (Number.isNaN(parsed.getTime())) return null;
+
+  // Reject impossible calendar dates like 2026-02-31
+  const check = new Date(parsed.getTime() + 7 * 60 * 60 * 1000);
+  if (
+    check.getUTCFullYear() !== Number(year) ||
+    check.getUTCMonth() + 1 !== Number(month) ||
+    check.getUTCDate() !== Number(day)
+  ) {
+    return null;
+  }
+
+  return parsed.toISOString();
+}
+
+function formatWibDateTime(iso) {
+  if (!iso) return '-';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return String(iso).slice(0, 16);
+  const wib = new Date(date.getTime() + 7 * 60 * 60 * 1000);
+  const yyyy = wib.getUTCFullYear();
+  const mm = String(wib.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(wib.getUTCDate()).padStart(2, '0');
+  const hh = String(wib.getUTCHours()).padStart(2, '0');
+  const min = String(wib.getUTCMinutes()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd} ${hh}:${min} WIB`;
+}
+
 function formatShortDate(iso) {
   if (!iso) return '-';
   return String(iso).slice(0, 10);
@@ -168,12 +240,16 @@ export function formatApplicationDetail(app) {
     `📅 <b>Tanggal Apply:</b> ${escapeHtml(formatShortDate(app.applied_at))}`,
     `🕒 <b>Terakhir Update:</b> ${escapeHtml(formatShortDate(app.updated_at))}`
   );
+  if (app.reminder_at && !app.reminder_sent) {
+    const note = app.reminder_note ? ` — ${escapeHtml(truncate(app.reminder_note, 150))}` : '';
+    lines.push(`⏰ <b>Pengingat:</b> ${escapeHtml(formatWibDateTime(app.reminder_at))}${note}`);
+  }
   if (app.notes) {
     lines.push('', `📝 <b>Catatan:</b>\n${escapeHtml(truncate(app.notes, 1000))}`);
   }
   lines.push(
     '',
-    `<i>Tip: tambah catatan dengan <code>/appnote ${app.id} catatanmu</code></i>`
+    `<i>Tip: <code>/remindapp ${app.id} YYYY-MM-DD HH:MM catatan</code> atau <code>/appnote ${app.id} catatan</code></i>`
   );
   return lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN);
 }
@@ -194,11 +270,46 @@ function buildApplicationKeyboard(app) {
     if (statusKeys[i + 1]) pair.push(makeStatusBtn(statusKeys[i + 1]));
     rows.push(pair);
   }
+  rows.push([Markup.button.callback('✍️ Draft Cover Letter', `clapp:${app.id}`)]);
   rows.push([
     Markup.button.callback('✏️ Edit Data', `appedit:${app.id}`),
     Markup.button.callback('🗑️ Hapus', `appdel:${app.id}`),
   ]);
   return Markup.inlineKeyboard(rows).reply_markup;
+}
+
+function buildDeleteConfirmKeyboard(appId) {
+  return Markup.inlineKeyboard([
+    [
+      Markup.button.callback('✅ Ya, Hapus', `appdelconfirm:${appId}`),
+      Markup.button.callback('⬅️ Batal', `appback:${appId}`),
+    ],
+  ]).reply_markup;
+}
+
+function buildAppsListKeyboard(apps, statusFilter, page, totalPages) {
+  const rows = [];
+  const quickApps = apps.slice(0, APPS_PAGE_SIZE);
+  for (let i = 0; i < quickApps.length; i += 5) {
+    rows.push(
+      quickApps.slice(i, i + 5).map((a) => Markup.button.callback(`#${a.id}`, `appview:${a.id}`))
+    );
+  }
+
+  if (totalPages > 1) {
+    const filterKey = statusFilter || 'all';
+    const navRow = [];
+    if (page > 1) {
+      navRow.push(Markup.button.callback('◀ Prev', `appspage:${filterKey}:${page - 1}`));
+    }
+    navRow.push(Markup.button.callback(`${page}/${totalPages}`, `appspage:${filterKey}:${page}`));
+    if (page < totalPages) {
+      navRow.push(Markup.button.callback('Next ▶', `appspage:${filterKey}:${page + 1}`));
+    }
+    rows.push(navRow);
+  }
+
+  return rows.length > 0 ? Markup.inlineKeyboard(rows).reply_markup : undefined;
 }
 
 function buildEditFieldKeyboard(appId) {
@@ -219,10 +330,16 @@ function buildEditFieldKeyboard(appId) {
   ]).reply_markup;
 }
 
-export function formatApplicationList(apps, statusFilter = null, counts = {}) {
+export function formatApplicationList(
+  apps,
+  statusFilter = null,
+  counts = {},
+  { page = 1, totalPages = 1, totalCount = null } = {}
+) {
+  const countLabel = totalCount !== null ? ` (${totalCount})` : '';
   const title = statusFilter
-    ? `📋 <b>Daftar Lamaran (${APPLICATION_STATUSES[statusFilter]?.emoji || ''} ${escapeHtml(APPLICATION_STATUSES[statusFilter]?.label || statusFilter)})</b>`
-    : '📋 <b>Daftar Lamaran Kamu</b>';
+    ? `📋 <b>Daftar Lamaran (${APPLICATION_STATUSES[statusFilter]?.emoji || ''} ${escapeHtml(APPLICATION_STATUSES[statusFilter]?.label || statusFilter)}${totalCount !== null ? ` • ${totalCount}` : ''})</b>`
+    : `📋 <b>Daftar Lamaran Kamu${countLabel}</b>`;
 
   const summaryParts = Object.entries(APPLICATION_STATUSES)
     .filter(([key]) => (counts[key] || 0) > 0)
@@ -231,6 +348,9 @@ export function formatApplicationList(apps, statusFilter = null, counts = {}) {
   const lines = [title];
   if (summaryParts.length > 0) {
     lines.push(summaryParts.join(' • '));
+  }
+  if (totalPages > 1) {
+    lines.push(`<i>Halaman ${page} dari ${totalPages}</i>`);
   }
   lines.push('');
 
@@ -246,14 +366,15 @@ export function formatApplicationList(apps, statusFilter = null, counts = {}) {
   for (const app of apps) {
     const meta = APPLICATION_STATUSES[app.status] || { label: app.status, emoji: '📌' };
     const companyText = app.company ? ` — ${escapeHtml(truncate(app.company, 60))}` : '';
+    const remBadge = app.reminder_at && !app.reminder_sent ? ' ⏰' : '';
     lines.push(
-      `<b>[${app.id}]</b> ${meta.emoji} ${escapeHtml(truncate(app.title, 80))}${companyText}\n    └ <i>${escapeHtml(meta.label)}</i> • ${escapeHtml(formatShortDate(app.updated_at))}`
+      `<b>[${app.id}]</b> ${meta.emoji} ${escapeHtml(truncate(app.title, 80))}${companyText}${remBadge}\n    └ <i>${escapeHtml(meta.label)}</i> • ${escapeHtml(formatShortDate(app.updated_at))}`
     );
   }
 
   lines.push(
     '',
-    'Ketuk tombol nomor di bawah atau ketik <code>/app &lt;id&gt;</code> untuk update status.'
+    'Ketuk tombol <b>#ID</b> di bawah, cari dengan <code>/searchapp</code>, atau backup via <code>/exportapps</code>.'
   );
   return lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN);
 }
@@ -343,6 +464,100 @@ export function createTelegramBot({ token, db, matcher, config }) {
     }
   });
 
+  const importBatchItems = (chatId, records) => {
+    let added = 0;
+    let skipped = 0;
+    let failed = 0;
+
+    for (const rec of records) {
+      const title = String(rec.title || '').trim();
+      if (!title) {
+        failed += 1;
+        continue;
+      }
+      const rawUrl = String(rec.url || '').trim();
+      const url = rawUrl && isValidHttpUrl(rawUrl) ? rawUrl : '';
+      const status = normalizeApplicationStatus(rec.status) || 'applied';
+      const { created } = db.createApplication(chatId, {
+        title,
+        company: rec.company || '',
+        location: rec.location || '',
+        url,
+        status,
+        notes: rec.notes || '',
+        matchScore: rec.matchScore ?? null,
+      });
+      if (created) added += 1;
+      else skipped += 1;
+    }
+
+    return { added, skipped, failed };
+  };
+
+  const renderAppsPage = (chatId, statusFilter = null, page = 1) => {
+    const totalCount = db.countApplications(chatId, statusFilter);
+    const totalPages = Math.max(1, Math.ceil(totalCount / APPS_PAGE_SIZE));
+    const safePage = Math.min(totalPages, Math.max(1, page));
+    const offset = (safePage - 1) * APPS_PAGE_SIZE;
+    const apps = db.listApplications(chatId, statusFilter, APPS_PAGE_SIZE, offset);
+    const counts = db.getApplicationCountsByStatus(chatId);
+    const text = formatApplicationList(apps, statusFilter, counts, {
+      page: safePage,
+      totalPages,
+      totalCount,
+    });
+    const extra = {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    };
+    const replyMarkup = buildAppsListKeyboard(apps, statusFilter, safePage, totalPages);
+    if (replyMarkup) extra.reply_markup = replyMarkup;
+    return { text, extra };
+  };
+
+  const generateAndReplyCoverLetter = async (ctx, job) => {
+    const user = db.ensureUser(ctx.chat.id);
+    if (!user.cv_text) {
+      return ctx.reply(
+        '❌ Upload CV kamu dulu ya (kirim PDF/DOCX/TXT) sebelum membuat draft cover letter.'
+      );
+    }
+
+    const statusMsg = await ctx.reply(
+      `✍️ Membuat draft cover letter untuk <b>${escapeHtml(truncate(job.title, 100))}</b>...`,
+      { parse_mode: 'HTML' }
+    );
+
+    try {
+      const draft = await matcher.draftCoverLetter(user.cv_text, job, user.preferences || '');
+      if (!draft) {
+        throw new Error('Gemini mengembalikan teks kosong.');
+      }
+      const header = [
+        `✍️ <b>Draft Cover Letter — ${escapeHtml(truncate(job.title, 100))}</b>`,
+        job.company ? `🏢 ${escapeHtml(truncate(job.company, 80))}` : '',
+        '',
+      ]
+        .filter((line, idx) => idx !== 1 || line)
+        .join('\n');
+      await safeEditMessage(
+        ctx,
+        ctx.chat.id,
+        statusMsg.message_id,
+        `${header}${escapeHtml(truncate(draft, 3500))}`,
+        { parse_mode: 'HTML', disable_web_page_preview: true }
+      );
+    } catch (err) {
+      const msg =
+        err instanceof GeminiQuotaExhaustedError
+          ? err.message
+          : `Gagal membuat draft cover letter: ${err.message}`;
+      await safeEditMessage(ctx, ctx.chat.id, statusMsg.message_id, `❌ ${escapeHtml(msg)}`, {
+        parse_mode: 'HTML',
+      });
+    }
+  };
+
   const notifyUser = async (chatId, job, evaluation, source, jobKey = null) => {
     const message = formatMatchNotification(job, evaluation, source);
     const extra = {
@@ -355,13 +570,66 @@ export function createTelegramBot({ token, db, matcher, config }) {
       buttons.push([Markup.button.url('🔗 Buka Lowongan', job.url)]);
     }
     if (jobKey && `apply:${jobKey}`.length <= 64) {
-      buttons.push([Markup.button.callback('✅ Tandai Applied', `apply:${jobKey}`)]);
+      buttons.push([
+        Markup.button.callback('✅ Tandai Applied', `apply:${jobKey}`),
+        Markup.button.callback('✍️ Cover Letter', `cljob:${jobKey}`),
+      ]);
     }
     if (buttons.length > 0) {
       extra.reply_markup = Markup.inlineKeyboard(buttons).reply_markup;
     }
 
     await bot.telegram.sendMessage(chatId, message, extra);
+  };
+
+  const notifySourceError = async (chatId, source, errorMessage) => {
+    const msg = [
+      '⚠️ <b>Peringatan Sumber Lowongan Bermasalah</b>',
+      '',
+      `URL ini sudah gagal <b>${source.consecutive_errors}× berturut-turut</b>:`,
+      `${escapeHtml(truncate(source.url, 300))}`,
+      '',
+      `Error terakhir: <code>${escapeHtml(truncate(errorMessage, 300))}</code>`,
+      '',
+      `Hapus dengan <code>/delurl ${source.id}</code> jika situs memang memblokir bot/sudah pindah, atau ganti ke URL RSS/feed.`,
+    ].join('\n');
+    await bot.telegram.sendMessage(chatId, msg, {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    });
+  };
+
+  const notifyReminder = async (chatId, app, kind = 'custom') => {
+    const heading =
+      kind === 'followup'
+        ? `⏰ <b>Waktunya Follow-up Lamaran #${app.id}!</b>`
+        : `🔔 <b>Pengingat Lamaran #${app.id}</b>`;
+    const lines = [
+      heading,
+      '',
+      `💼 <b>Posisi:</b> ${escapeHtml(truncate(app.title, 200))}`,
+    ];
+    if (app.company) lines.push(`🏢 <b>Perusahaan:</b> ${escapeHtml(truncate(app.company, 120))}`);
+    if (kind === 'followup') {
+      lines.push(
+        '',
+        `Lamaran ini masih berstatus <b>Applied</b> sejak ${escapeHtml(formatShortDate(app.applied_at))}. Saatnya cek email atau kirim pesan follow-up ke HR/recruiter!`
+      );
+    } else if (app.reminder_note) {
+      lines.push('', `📝 <b>Catatan:</b> ${escapeHtml(truncate(app.reminder_note, 500))}`);
+    }
+
+    const buttons = [];
+    if (isValidHttpUrl(app.url)) {
+      buttons.push([Markup.button.url('🔗 Buka Lowongan', app.url)]);
+    }
+    buttons.push([Markup.button.callback(`📌 Kelola Lamaran (#${app.id})`, `appview:${app.id}`)]);
+
+    await bot.telegram.sendMessage(chatId, lines.join('\n'), {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: Markup.inlineKeyboard(buttons).reply_markup,
+    });
   };
 
   bot.start(async (ctx) => {
@@ -399,33 +667,103 @@ export function createTelegramBot({ token, db, matcher, config }) {
         '<code>/listurl</code> — Lihat semua URL yang sedang dipantau',
         '<code>/delurl &lt;id&gt;</code> — Hapus URL berdasarkan ID dari /listurl',
         '',
-        '⚙️ <b>Kontrol & Pengecekan</b>',
+        '⚙️ <b>Kontrol, Filter & Preferensi</b>',
         '<code>/check</code> — Scan & cocokkan lowongan sekarang juga',
-        '<code>/threshold &lt;0-100&gt;</code> — Atur minimal skor kecocokan untuk notif (default 70)',
+        '<code>/threshold &lt;0-100&gt;</code> — Atur minimal skor kecocokan untuk notif',
+        '<code>/filters</code> — Lihat filter keyword & preferensi saat ini',
+        '<code>/filterinclude &lt;kw1, kw2&gt;</code> — Wajib ada salah satu keyword (hemat kuota Gemini)',
+        '<code>/filterexclude &lt;kw1, kw2&gt;</code> — Abaikan judul mengandung keyword ini',
+        '<code>/prefs &lt;teks&gt;</code> — Preferensi lokasi/visa/remote untuk penilaian AI',
         '<code>/status</code> — Lihat status & statistik bot',
-        '<code>/resetseen</code> — Reset riwayat lowongan yang sudah dicek (agar di-scan ulang)',
+        '<code>/resetseen</code> — Reset riwayat lowongan yang sudah dicek',
         '',
         '📌 <b>Tracking Lamaran Kerja</b>',
-        '<code>/apply &lt;posisi&gt; | &lt;perusahaan&gt; | &lt;url&gt;</code> — Catat lamaran manual (atau klik tombol ✅ di notif)',
-        '<code>/apps [status]</code> — Lihat semua lamaran (opsional filter status)',
-        '<code>/app &lt;id&gt;</code> — Detail & tombol update status lamaran',
-        '<code>/appstatus &lt;id&gt; &lt;status&gt; [catatan]</code> — Update status lamaran lewat teks',
-        '<code>/editapp &lt;id&gt; &lt;field&gt; &lt;nilai&gt;</code> — Edit posisi, perusahaan, lokasi, url, catatan, skor, atau status',
-        '<code>/appnote &lt;id&gt; &lt;catatan&gt;</code> — Tambah/ubah catatan lamaran',
-        '<code>/delapp &lt;id&gt;</code> — Hapus catatan lamaran',
+        '<code>/apply &lt;posisi&gt; | &lt;perusahaan&gt; | &lt;url&gt;</code> — Catat lamaran manual (atau klik ✅ di notif)',
+        '<code>/apps [status]</code> — Daftar lamaran + pagination & filter status',
+        '<code>/searchapp &lt;kata&gt;</code> — Cari lamaran tersimpan',
+        '<code>/app &lt;id&gt;</code> — Detail, update status, edit data & draft cover letter',
+        '<code>/appstatus &lt;id&gt; &lt;status&gt; [catatan]</code> — Update status lewat teks',
+        '<code>/editapp &lt;id&gt; &lt;field&gt; &lt;nilai&gt;</code> — Edit field lamaran',
+        '<code>/appnote &lt;id&gt; &lt;catatan&gt;</code> — Tambah/ubah catatan',
+        '<code>/remindapp &lt;id&gt; &lt;YYYY-MM-DD [HH:MM]&gt; [catatan]</code> — Pengingat khusus',
+        '<code>/reminders</code> — Lihat pengingat aktif',
+        '<code>/followupdays &lt;hari&gt;</code> — Auto follow-up untuk status Applied (0=mati)',
+        '<code>/importapps</code> — Import batch lamaran (teks multi-baris atau upload .csv)',
+        '<code>/exportapps</code> — Export semua lamaran ke file CSV',
+        '<code>/delapp &lt;id&gt;</code> — Hapus lamaran',
       ].join('\n'),
       { parse_mode: 'HTML' }
     );
   });
 
-  // Upload CV file handler (PDF, DOCX, TXT)
+  // Upload CV file handler (PDF, DOCX, TXT) or batch CSV import
   bot.on('document', async (ctx) => {
     const doc = ctx.message.document;
     const filename = doc.file_name || 'cv';
     const mimeType = doc.mime_type || '';
+    const caption = String(ctx.message.caption || '').trim().toLowerCase();
+    const isCsvImport =
+      filename.toLowerCase().endsWith('.csv') ||
+      mimeType.toLowerCase() === 'text/csv' ||
+      caption.startsWith('/importapps');
 
     if (doc.file_size && doc.file_size > MAX_CV_BYTES) {
       return ctx.reply('❌ Ukuran file terlalu besar (maksimal 10 MB).');
+    }
+
+    if (isCsvImport) {
+      const statusMsg = await ctx.reply(
+        `⏳ Mengimpor lamaran dari <b>${escapeHtml(truncate(filename, 120))}</b>...`,
+        { parse_mode: 'HTML' }
+      );
+      try {
+        const fileLink = await ctx.telegram.getFileLink(doc.file_id);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 20_000);
+        let csvText;
+        try {
+          const response = await fetch(fileLink.href, { signal: controller.signal });
+          if (!response.ok) {
+            throw new Error(`Gagal mengunduh file dari Telegram (HTTP ${response.status}).`);
+          }
+          const buffer = Buffer.from(await response.arrayBuffer());
+          if (buffer.byteLength > MAX_CV_BYTES) {
+            throw new Error('Ukuran file terlalu besar (maksimal 10 MB).');
+          }
+          csvText = buffer.toString('utf8');
+        } finally {
+          clearTimeout(timer);
+        }
+
+        const records = parseCsvRecords(csvText);
+        if (records.length === 0) {
+          throw new Error('File CSV kosong atau tidak terbaca.');
+        }
+        const stats = importBatchItems(ctx.chat.id, records);
+        await safeEditMessage(
+          ctx,
+          ctx.chat.id,
+          statusMsg.message_id,
+          [
+            `✅ <b>Import CSV selesai!</b>`,
+            `• Ditambahkan: <b>${stats.added}</b>`,
+            `• Dilewati (duplikat): <b>${stats.skipped}</b>`,
+            `• Baris dilewati (kosong): <b>${stats.failed}</b>`,
+            '',
+            'Cek hasilnya dengan <code>/apps</code>.',
+          ].join('\n'),
+          { parse_mode: 'HTML' }
+        );
+      } catch (err) {
+        await safeEditMessage(
+          ctx,
+          ctx.chat.id,
+          statusMsg.message_id,
+          `❌ Gagal import CSV: ${escapeHtml(truncate(err.message, 500))}`,
+          { parse_mode: 'HTML' }
+        );
+      }
+      return;
     }
 
     const statusMsg = await ctx.reply(`⏳ Membaca CV <b>${escapeHtml(truncate(filename, 120))}</b>...`, {
@@ -730,23 +1068,262 @@ export function createTelegramBot({ token, db, matcher, config }) {
       }
     }
 
-    const apps = db.listApplications(ctx.chat.id, statusFilter, 20);
-    const counts = db.getApplicationCountsByStatus(ctx.chat.id);
-    const text = formatApplicationList(apps, statusFilter, counts);
+    const { text, extra } = renderAppsPage(ctx.chat.id, statusFilter, 1);
+    await ctx.reply(text, extra);
+  });
 
-    const extra = { parse_mode: 'HTML', disable_web_page_preview: true };
-    if (apps.length > 0) {
-      const quickRows = [];
-      const topApps = apps.slice(0, 10);
-      for (let i = 0; i < topApps.length; i += 5) {
-        quickRows.push(
-          topApps.slice(i, i + 5).map((a) => Markup.button.callback(`#${a.id}`, `appview:${a.id}`))
-        );
-      }
-      extra.reply_markup = Markup.inlineKeyboard(quickRows).reply_markup;
+  bot.command('searchapp', async (ctx) => {
+    const query = ctx.message.text.replace(/^\/searchapp(@\w+)?\s*/i, '').trim();
+    if (!query) {
+      return ctx.reply(
+        'Format: <code>/searchapp &lt;kata kunci&gt;</code>\nContoh: <code>/searchapp Ireland</code> atau <code>/searchapp Stockbit</code>',
+        { parse_mode: 'HTML' }
+      );
     }
 
-    await ctx.reply(text, extra);
+    const apps = db.searchApplications(ctx.chat.id, query, 20);
+    if (apps.length === 0) {
+      return ctx.reply(`🔎 Tidak ada lamaran yang cocok dengan "<b>${escapeHtml(query)}</b>".`, {
+        parse_mode: 'HTML',
+      });
+    }
+
+    const lines = [`🔎 <b>Hasil Pencarian "${escapeHtml(query)}" (${apps.length}):</b>`, ''];
+    for (const app of apps) {
+      const meta = APPLICATION_STATUSES[app.status] || { label: app.status, emoji: '📌' };
+      const companyText = app.company ? ` — ${escapeHtml(truncate(app.company, 60))}` : '';
+      lines.push(
+        `<b>[${app.id}]</b> ${meta.emoji} ${escapeHtml(truncate(app.title, 80))}${companyText}\n    └ <i>${escapeHtml(meta.label)}</i> • ${escapeHtml(formatShortDate(app.updated_at))}`
+      );
+    }
+    const quickRows = [];
+    const topApps = apps.slice(0, 10);
+    for (let i = 0; i < topApps.length; i += 5) {
+      quickRows.push(
+        topApps.slice(i, i + 5).map((a) => Markup.button.callback(`#${a.id}`, `appview:${a.id}`))
+      );
+    }
+    await ctx.reply(lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN), {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: Markup.inlineKeyboard(quickRows).reply_markup,
+    });
+  });
+
+  bot.command('exportapps', async (ctx) => {
+    const apps = db.listApplications(ctx.chat.id, null, 10_000, 0);
+    if (apps.length === 0) {
+      return ctx.reply('ℹ️ Belum ada lamaran untuk di-export.');
+    }
+    const csv = serializeApplicationsCsv(apps);
+    const today = new Date().toISOString().slice(0, 10);
+    await ctx.replyWithDocument(
+      { source: Buffer.from(csv, 'utf8'), filename: `applications-${today}.csv` },
+      { caption: `📦 Backup ${apps.length} lamaran (${today}).` }
+    );
+  });
+
+  bot.command('importapps', async (ctx) => {
+    const raw = ctx.message.text.replace(/^\/importapps(@\w+)?\s*/i, '').trim();
+    if (!raw) {
+      return ctx.reply(
+        [
+          '📥 <b>Cara Import Batch Lamaran</b>',
+          '',
+          '<b>Cara 1 — Upload file .CSV</b> (misal hasil <code>/exportapps</code>) langsung ke chat ini.',
+          '',
+          '<b>Cara 2 — Kirim teks multi-baris:</b>',
+          '<code>/importapps',
+          'QA Engineer | Stockbit | Jakarta | https://... | interview | Selesai HR',
+          'SDET | Fiserv | Dublin | https://... | applied | Prioritas',
+          '</code>',
+          '<i>Format kolom: Posisi | Perusahaan | Lokasi | URL | Status | Catatan (duplikat otomatis dilewati).</i>',
+        ].join('\n'),
+        { parse_mode: 'HTML', disable_web_page_preview: true }
+      );
+    }
+
+    const records = parseBatchPipeLines(raw);
+    const stats = importBatchItems(ctx.chat.id, records);
+    await ctx.reply(
+      [
+        `✅ <b>Import selesai!</b>`,
+        `• Ditambahkan: <b>${stats.added}</b>`,
+        `• Dilewati (duplikat): <b>${stats.skipped}</b>`,
+        `• Baris dilewati (kosong): <b>${stats.failed}</b>`,
+        '',
+        'Cek hasilnya dengan <code>/apps</code>.',
+      ].join('\n'),
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.command('filters', async (ctx) => {
+    const user = db.ensureUser(ctx.chat.id);
+    await ctx.reply(
+      [
+        '🎛️ <b>Filter & Preferensi Pencarian</b>',
+        '',
+        `✅ <b>Include Keywords:</b> ${user.include_keywords ? `<code>${escapeHtml(user.include_keywords)}</code>` : '<i>(tidak diatur — semua lolos)</i>'}`,
+        `🚫 <b>Exclude Keywords (di judul):</b> ${user.exclude_keywords ? `<code>${escapeHtml(user.exclude_keywords)}</code>` : '<i>(tidak diatur)</i>'}`,
+        `🧭 <b>Preferensi AI:</b> ${user.preferences ? escapeHtml(truncate(user.preferences, 800)) : '<i>(tidak diatur)</i>'}`,
+        `⏰ <b>Auto Follow-up:</b> ${user.followup_days > 0 ? `Setiap ${user.followup_days} hari` : 'Nonaktif'}`,
+        '',
+        'Ubah dengan:',
+        '<code>/filterinclude qa, sdet, test, automation</code>',
+        '<code>/filterexclude intern, sales, designer</code>',
+        '<code>/prefs Visa sponsorship Europe/UK/Ireland, senior QA</code>',
+        '<code>/followupdays 7</code> <i>(kirim <code>-</code> untuk mengosongkan filter/prefs)</i>',
+      ].join('\n'),
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.command('filterinclude', async (ctx) => {
+    const raw = ctx.message.text.replace(/^\/filterinclude(@\w+)?\s*/i, '').trim();
+    if (!raw) {
+      return ctx.reply(
+        'Contoh:\n<code>/filterinclude qa, sdet, test, automation</code>\nKirim <code>/filterinclude -</code> untuk menghapus filter.',
+        { parse_mode: 'HTML' }
+      );
+    }
+    const nextVal = isClearToken(raw) ? '' : raw;
+    db.setUserFilters(ctx.chat.id, { includeKeywords: nextVal });
+    await ctx.reply(
+      nextVal
+        ? `✅ Include keywords disimpan: <code>${escapeHtml(nextVal)}</code>`
+        : '🗑️ Include keywords dikosongkan.',
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.command('filterexclude', async (ctx) => {
+    const raw = ctx.message.text.replace(/^\/filterexclude(@\w+)?\s*/i, '').trim();
+    if (!raw) {
+      return ctx.reply(
+        'Contoh:\n<code>/filterexclude intern, sales, designer</code>\nKirim <code>/filterexclude -</code> untuk menghapus filter.',
+        { parse_mode: 'HTML' }
+      );
+    }
+    const nextVal = isClearToken(raw) ? '' : raw;
+    db.setUserFilters(ctx.chat.id, { excludeKeywords: nextVal });
+    await ctx.reply(
+      nextVal
+        ? `✅ Exclude keywords disimpan: <code>${escapeHtml(nextVal)}</code>`
+        : '🗑️ Exclude keywords dikosongkan.',
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.command('prefs', async (ctx) => {
+    const raw = ctx.message.text.replace(/^\/prefs(@\w+)?\s*/i, '').trim();
+    if (!raw) {
+      return ctx.reply(
+        'Contoh:\n<code>/prefs Wajib visa sponsorship untuk luar negeri (Europe/UK/Ireland/SG), atau hybrid Jakarta</code>\nKirim <code>/prefs -</code> untuk mengosongkan.',
+        { parse_mode: 'HTML' }
+      );
+    }
+    const nextVal = isClearToken(raw) ? '' : raw;
+    db.setUserPreferences(ctx.chat.id, nextVal);
+    await ctx.reply(
+      nextVal
+        ? `✅ Preferensi pencarian disimpan:\n${escapeHtml(truncate(nextVal, 800))}`
+        : '🗑️ Preferensi pencarian dikosongkan.',
+      { parse_mode: 'HTML' }
+    );
+  });
+
+  bot.command('remindapp', async (ctx) => {
+    const raw = ctx.message.text.replace(/^\/remindapp(@\w+)?\s*/i, '').trim();
+    const clearMatch = raw.match(/^(\d+)\s+(-|clear|hapus)$/i);
+    if (clearMatch) {
+      const appId = Number.parseInt(clearMatch[1], 10);
+      const updated = db.clearApplicationReminder(ctx.chat.id, appId);
+      if (!updated) {
+        return ctx.reply(`❌ Lamaran ID <code>${appId}</code> tidak ditemukan.`, {
+          parse_mode: 'HTML',
+        });
+      }
+      return ctx.reply(`🗑️ Pengingat untuk lamaran #${appId} dihapus.`);
+    }
+
+    const match = raw.match(/^(\d+)\s+(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2})?)(?:\s+([\s\S]+))?$/);
+    if (!match) {
+      return ctx.reply(
+        [
+          'Format pengingat (waktu <b>WIB</b>):',
+          '<code>/remindapp &lt;id&gt; YYYY-MM-DD [HH:MM] [catatan]</code>',
+          '',
+          'Contoh:',
+          '<code>/remindapp 1 2026-12-24 14:00 Interview User</code>',
+          '<code>/remindapp 2 2026-12-27 Follow-up HR</code>',
+          '<code>/remindapp 1 -</code> <i>(hapus pengingat)</i>',
+        ].join('\n'),
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    const appId = Number.parseInt(match[1], 10);
+    const iso = parseReminderDateTime(match[2]);
+    if (!iso) {
+      return ctx.reply('❌ Format tanggal/jam tidak valid. Gunakan <code>YYYY-MM-DD</code> atau <code>YYYY-MM-DD HH:MM</code>.', {
+        parse_mode: 'HTML',
+      });
+    }
+
+    const updated = db.setApplicationReminder(ctx.chat.id, appId, iso, match[3] || '');
+    if (!updated) {
+      return ctx.reply(`❌ Lamaran ID <code>${appId}</code> tidak ditemukan.`, { parse_mode: 'HTML' });
+    }
+    await ctx.reply(
+      `⏰ <b>Pengingat diset untuk Lamaran #${updated.id}!</b>\nWaktu: ${escapeHtml(formatWibDateTime(updated.reminder_at))}\n\n${formatApplicationDetail(updated)}`,
+      {
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        reply_markup: buildApplicationKeyboard(updated),
+      }
+    );
+  });
+
+  bot.command('reminders', async (ctx) => {
+    const list = db.listUpcomingReminders(ctx.chat.id, 20);
+    const user = db.ensureUser(ctx.chat.id);
+    const lines = [
+      '⏰ <b>Daftar Pengingat Aktif</b>',
+      `<i>Auto follow-up Applied: ${user.followup_days > 0 ? `${user.followup_days} hari` : 'Nonaktif'} (/followupdays)</i>`,
+      '',
+    ];
+    if (list.length === 0) {
+      lines.push('Belum ada pengingat khusus. Tambah dengan:\n<code>/remindapp &lt;id&gt; YYYY-MM-DD HH:MM catatan</code>');
+    } else {
+      for (const app of list) {
+        const company = app.company ? ` — ${escapeHtml(truncate(app.company, 50))}` : '';
+        const note = app.reminder_note ? `\n    └ ${escapeHtml(truncate(app.reminder_note, 100))}` : '';
+        lines.push(
+          `<b>[${app.id}]</b> ${escapeHtml(formatWibDateTime(app.reminder_at))}\n    ${escapeHtml(truncate(app.title, 70))}${company}${note}`
+        );
+      }
+    }
+    await ctx.reply(lines.join('\n'), { parse_mode: 'HTML' });
+  });
+
+  bot.command('followupdays', async (ctx) => {
+    const arg = ctx.message.text.replace(/^\/followupdays(@\w+)?\s*/i, '').trim();
+    const num = Number(arg);
+    if (!arg || Number.isNaN(num) || num < 0 || num > 90) {
+      const user = db.ensureUser(ctx.chat.id);
+      return ctx.reply(
+        `⏰ Auto follow-up saat ini: <b>${user.followup_days > 0 ? `${user.followup_days} hari` : 'Nonaktif'}</b>.\nUbah dengan <code>/followupdays 7</code> (isi <code>0</code> untuk mematikan).`,
+        { parse_mode: 'HTML' }
+      );
+    }
+    const saved = db.setUserFollowupDays(ctx.chat.id, num);
+    await ctx.reply(
+      saved > 0
+        ? `✅ Bot akan mengingatkan follow-up untuk lamaran berstatus <b>Applied</b> setelah <b>${saved} hari</b>.`
+        : '🔕 Pengingat auto follow-up dinonaktifkan.',
+      { parse_mode: 'HTML' }
+    );
   });
 
   bot.command('app', async (ctx) => {
@@ -1043,8 +1620,79 @@ export function createTelegramBot({ token, db, matcher, config }) {
     );
   });
 
-  // Inline button: delete application
+  // Inline button: pagination for /apps
+  bot.action(/^appspage:([a-z]+):(\d+)$/, async (ctx) => {
+    const rawFilter = ctx.match[1];
+    const page = Number.parseInt(ctx.match[2], 10);
+    const statusFilter = rawFilter === 'all' ? null : normalizeApplicationStatus(rawFilter);
+    const { text, extra } = renderAppsPage(ctx.chat.id, statusFilter, page);
+    await ctx.answerCbQuery();
+    try {
+      await ctx.editMessageText(text, extra);
+    } catch (err) {
+      if (!String(err.message).includes('not modified')) {
+        console.error('[Bot] Gagal ganti halaman /apps:', err.message);
+      }
+    }
+  });
+
+  // Inline button: draft cover letter for a matched job notification
+  bot.action(/^cljob:([a-f0-9]{16,40})$/, async (ctx) => {
+    const jobKey = ctx.match[1];
+    const seen = db.getSeenJobByKey(ctx.chat.id, jobKey);
+    if (!seen) {
+      return ctx.answerCbQuery('Data lowongan lama tidak ditemukan.', { show_alert: true });
+    }
+    await ctx.answerCbQuery('Menyiapkan draft cover letter...');
+    await generateAndReplyCoverLetter(ctx, {
+      title: seen.title,
+      company: seen.company,
+      url: seen.url,
+    });
+  });
+
+  // Inline button: draft cover letter for a tracked application
+  bot.action(/^clapp:(\d+)$/, async (ctx) => {
+    const appId = Number.parseInt(ctx.match[1], 10);
+    const app = db.getApplicationById(ctx.chat.id, appId);
+    if (!app) {
+      return ctx.answerCbQuery('Lamaran tidak ditemukan atau sudah dihapus.', { show_alert: true });
+    }
+    await ctx.answerCbQuery('Menyiapkan draft cover letter...');
+    await generateAndReplyCoverLetter(ctx, {
+      title: app.title,
+      company: app.company,
+      location: app.location,
+      url: app.url,
+      description: app.notes || '',
+    });
+  });
+
+  // Inline button: delete confirmation prompt
   bot.action(/^appdel:(\d+)$/, async (ctx) => {
+    const appId = Number.parseInt(ctx.match[1], 10);
+    const app = db.getApplicationById(ctx.chat.id, appId);
+    if (!app) {
+      return ctx.answerCbQuery('Lamaran sudah dihapus sebelumnya.', { show_alert: true });
+    }
+    await ctx.answerCbQuery();
+    try {
+      await ctx.editMessageText(
+        `⚠️ <b>Yakin mau hapus Lamaran #${app.id}?</b>\n💼 ${escapeHtml(truncate(app.title, 100))}${app.company ? ` — ${escapeHtml(truncate(app.company, 80))}` : ''}`,
+        {
+          parse_mode: 'HTML',
+          reply_markup: buildDeleteConfirmKeyboard(app.id),
+        }
+      );
+    } catch (err) {
+      if (!String(err.message).includes('not modified')) {
+        console.error('[Bot] Gagal tampilkan konfirmasi hapus:', err.message);
+      }
+    }
+  });
+
+  // Inline button: confirmed delete application
+  bot.action(/^appdelconfirm:(\d+)$/, async (ctx) => {
     const appId = Number.parseInt(ctx.match[1], 10);
     const removed = db.removeApplication(ctx.chat.id, appId);
     if (!removed) {
@@ -1130,6 +1778,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
       db,
       matcher,
       notify: notifyUser,
+      notifySourceError,
       maxJobsPerSource: config.maxJobsPerSource,
     });
 
@@ -1148,6 +1797,9 @@ export function createTelegramBot({ token, db, matcher, config }) {
       `• Lowongan baru dianalisis: ${result.newJobsEvaluated}`,
       `• Lowongan cocok (notif dikirim): ${result.matchesFound}`,
     ];
+    if (result.filteredOutCount > 0) {
+      lines.push(`• Terfilter sebelum AI (hemat kuota): ${result.filteredOutCount}`);
+    }
 
     if (result.quotaExhausted) {
       lines.push(
@@ -1176,5 +1828,5 @@ export function createTelegramBot({ token, db, matcher, config }) {
     });
   });
 
-  return { bot, notifyUser };
+  return { bot, notifyUser, notifySourceError, notifyReminder };
 }

@@ -3,14 +3,24 @@ import assert from 'node:assert/strict';
 import { BotDatabase } from '../src/db.js';
 import { parseCvBuffer } from '../src/cvParser.js';
 import { buildJobKey, extractHtmlDigest, parseJsonJobs, scrapeJobsFromSource } from '../src/jobScraper.js';
-import { checkUserJobs } from '../src/monitor.js';
+import {
+  checkDueReminders,
+  checkUserJobs,
+  matchesKeywordFilters,
+} from '../src/monitor.js';
 import {
   formatApplicationDetail,
   formatApplicationList,
   formatMatchNotification,
   normalizeApplicationEditField,
   normalizeApplicationStatus,
+  parseReminderDateTime,
 } from '../src/bot.js';
+import {
+  parseBatchPipeLines,
+  parseCsvRecords,
+  serializeApplicationsCsv,
+} from '../src/csvUtils.js';
 import {
   GeminiQuotaExhaustedError,
   JobMatcher,
@@ -610,4 +620,219 @@ test('monitor checkUserJobs: passes jobKey to notify callback', async () => {
   assert.match(receivedJobKey, /^[a-f0-9]{32}$/);
   assert.ok(db.getSeenJobByKey('444', receivedJobKey));
   db.close();
+});
+
+test('csvUtils: serializes and parses CSV with quotes, commas, BOM, and pipe batch lines', () => {
+  const sample = [
+    {
+      id: 1,
+      title: 'QA Engineer, Senior',
+      company: 'Acme "Global"',
+      location: 'Dublin, Ireland',
+      url: 'https://acme.com/jobs/1',
+      match_score: 88,
+      status: 'interview',
+      notes: 'Round 1\nPassed HR',
+      applied_at: '2026-12-01T00:00:00.000Z',
+      updated_at: '2026-12-05T00:00:00.000Z',
+    },
+  ];
+  const csv = serializeApplicationsCsv(sample);
+  const parsed = parseCsvRecords(csv);
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].title, 'QA Engineer, Senior');
+  assert.equal(parsed[0].company, 'Acme "Global"');
+  assert.equal(parsed[0].matchScore, 88);
+  assert.equal(parsed[0].notes, 'Round 1\nPassed HR');
+
+  const pipe = parseBatchPipeLines(
+    '# comment\nSDET | Fiserv | Dublin | https://example.com | applied | Priority\nQA | Stockbit'
+  );
+  assert.equal(pipe.length, 2);
+  assert.equal(pipe[0].company, 'Fiserv');
+  assert.equal(pipe[1].status, 'applied');
+});
+
+test('matchesKeywordFilters & checkUserJobs: skips Gemini on filtered-out jobs', async () => {
+  assert.equal(
+    matchesKeywordFilters(
+      { title: 'Senior QA Engineer', description: 'Work closely with designers and sales team' },
+      'qa, sdet',
+      'designer, sales'
+    ).allowed,
+    true
+  );
+  assert.equal(
+    matchesKeywordFilters(
+      { title: 'UI/UX Designer', description: 'QA mindset' },
+      'qa, sdet',
+      'designer, sales'
+    ).allowed,
+    false
+  );
+  assert.equal(
+    matchesKeywordFilters(
+      { title: 'Account Executive', description: 'B2B SaaS sales' },
+      'qa, sdet',
+      ''
+    ).allowed,
+    false
+  );
+
+  const db = new BotDatabase(':memory:', 70);
+  db.saveUserCv('888', { text: 'QA Automation Engineer CV with enough text.', filename: 'cv.pdf' });
+  db.setUserFilters('888', { includeKeywords: 'qa, sdet', excludeKeywords: 'intern' });
+  db.addJobSource('888', 'https://jobs.example.com/feed.rss');
+
+  let evalCount = 0;
+  const result = await checkUserJobs('888', {
+    db,
+    scraper: async () => ({
+      sourceType: 'rss',
+      finalUrl: 'https://jobs.example.com/feed.rss',
+      jobs: [
+        { title: 'Senior SDET', company: 'A', url: 'https://jobs.example.com/1', description: 'Automation '.repeat(30) },
+        { title: 'QA Intern', company: 'B', url: 'https://jobs.example.com/2', description: 'Internship '.repeat(30) },
+        { title: 'Marketing Manager', company: 'C', url: 'https://jobs.example.com/3', description: 'SEO '.repeat(30) },
+      ],
+    }),
+    matcher: {
+      evaluateMatch: async (_cv, _job, _threshold, prefs) => {
+        evalCount += 1;
+        assert.equal(prefs, '');
+        return { score: 85, isMatch: true, summary: 'Cocok', matchingPoints: [], missingSkills: [] };
+      },
+    },
+    notify: async () => {},
+  });
+
+  assert.equal(evalCount, 1);
+  assert.equal(result.newJobsEvaluated, 1);
+  assert.equal(result.filteredOutCount, 2);
+  assert.equal(result.matchesFound, 1);
+  db.close();
+});
+
+test('checkUserJobs: alerts once after 3 consecutive source errors and resets on recovery', async () => {
+  const db = new BotDatabase(':memory:', 70);
+  db.saveUserCv('666', { text: 'Senior QA Engineer CV with enough text.', filename: 'cv.pdf' });
+  db.addJobSource('666', 'https://flaky.example.com/careers');
+
+  let alerts = 0;
+  const failScraper = async () => {
+    throw new Error('HTTP 520');
+  };
+  const notifySourceError = async () => {
+    alerts += 1;
+  };
+
+  for (let i = 0; i < 4; i += 1) {
+    await checkUserJobs('666', { db, matcher: {}, notify: async () => {}, notifySourceError, scraper: failScraper });
+  }
+  assert.equal(alerts, 1);
+  assert.equal(db.listJobSources('666')[0].consecutive_errors, 4);
+
+  // Recovery resets consecutive_errors and error_alerted
+  await checkUserJobs('666', {
+    db,
+    matcher: {},
+    notify: async () => {},
+    notifySourceError,
+    scraper: async () => ({ sourceType: 'rss', finalUrl: 'https://flaky.example.com/careers', jobs: [] }),
+  });
+  const recovered = db.listJobSources('666')[0];
+  assert.equal(recovered.consecutive_errors, 0);
+  assert.equal(recovered.error_alerted, 0);
+  db.close();
+});
+
+test('db pagination, search, reminders, parseReminderDateTime, and checkDueReminders', async () => {
+  assert.equal(parseReminderDateTime('2026-12-24 14:30'), '2026-12-24T07:30:00.000Z');
+  assert.equal(parseReminderDateTime('2026-12-24'), '2026-12-24T02:00:00.000Z');
+  assert.equal(parseReminderDateTime('2026-02-31'), null);
+  assert.equal(parseReminderDateTime('not-a-date'), null);
+
+  const db = new BotDatabase(':memory:', 70);
+  db.setUserFollowupDays('222', 7);
+  const { application: a1 } = db.createApplication('222', {
+    title: 'SDET',
+    company: 'Fiserv',
+    location: 'Dublin, Ireland',
+  });
+  const { application: a2 } = db.createApplication('222', {
+    title: 'QA Engineer',
+    company: 'Stockbit',
+    location: 'Jakarta',
+    status: 'interview',
+  });
+
+  // Backdate a1 applied_at by 10 days to trigger auto follow-up
+  db.db
+    .prepare(`UPDATE applications SET applied_at = ? WHERE id = ?`)
+    .run('2026-12-01T00:00:00.000Z', a1.id);
+  db.setApplicationReminder('222', a2.id, '2026-12-10T07:00:00.000Z', 'Interview HR');
+
+  assert.equal(db.countApplications('222'), 2);
+  assert.equal(db.listApplications('222', null, 1, 0).length, 1);
+  assert.equal(db.listApplications('222', null, 1, 1).length, 1);
+  assert.equal(db.searchApplications('222', 'ireland').length, 1);
+  assert.equal(db.listUpcomingReminders('222').length, 1);
+
+  const sent = [];
+  const res1 = await checkDueReminders({
+    db,
+    nowIso: '2026-12-20T08:00:00.000Z',
+    notifyReminder: async (_chatId, app, kind) => sent.push({ id: app.id, kind }),
+  });
+  assert.deepEqual(res1, { customSent: 1, followupSent: 1, errors: 0 });
+  assert.deepEqual(sent, [
+    { id: a2.id, kind: 'custom' },
+    { id: a1.id, kind: 'followup' },
+  ]);
+
+  // Second run sends nothing
+  const res2 = await checkDueReminders({
+    db,
+    nowIso: '2026-12-20T09:00:00.000Z',
+    notifyReminder: async () => {
+      throw new Error('Should not re-send');
+    },
+  });
+  assert.deepEqual(res2, { customSent: 0, followupSent: 0, errors: 0 });
+  db.close();
+});
+
+test('JobMatcher: passes preferences to evaluateMatch and drafts cover letter', async () => {
+  const prompts = [];
+  const matcher = new JobMatcher('fake-key', 'gemini-3.5-flash-lite', {
+    minDelayMs: 0,
+    maxRetries: 0,
+  });
+  matcher.ai = {
+    models: {
+      generateContent: async (req) => {
+        prompts.push(req.contents);
+        if (prompts.length === 1) {
+          return { text: '{"score":90,"summary":"Cocok","matchingPoints":[],"missingSkills":[]}' };
+        }
+        return { text: 'Dear Hiring Manager, I am excited to apply.' };
+      },
+    },
+  };
+
+  const match = await matcher.evaluateMatch(
+    'QA Engineer CV',
+    { title: 'Senior SDET', description: 'Selenium' },
+    70,
+    'Wajib visa sponsorship Europe'
+  );
+  assert.equal(match.score, 90);
+  assert.match(prompts[0], /Wajib visa sponsorship Europe/);
+
+  const draft = await matcher.draftCoverLetter(
+    'QA Engineer CV',
+    { title: 'Senior SDET', company: 'Fiserv' },
+    'Visa sponsorship'
+  );
+  assert.match(draft, /Dear Hiring Manager/);
 });

@@ -1,13 +1,18 @@
 # 🤖 Job Matcher Telegram Bot
 
-An automated Telegram bot that monitors your chosen career pages, job boards, RSS feeds, or JSON job APIs, compares every new job posting against your CV/resume using **Gemini AI**, and sends you an instant Telegram notification whenever a match is found.
+An automated Telegram bot that monitors your chosen career pages, job boards, RSS feeds, or JSON job APIs, compares every new job posting against your CV/resume using **Gemini AI**, sends instant notifications when matches are found, and lets you track your entire job application pipeline right inside Telegram.
 
-## ✨ How It Works
+## ✨ Features
 
-1. **Upload Your CV** — Send your CV/resume (`PDF`, `DOCX`, or `TXT`) directly to the Telegram bot (or use `/setcv`).
-2. **Add Job Sources** — Register career page URLs, job boards, RSS/Atom feeds, or JSON job APIs using `/addurl <url>`.
-3. **Auto-Search & Compare** — The bot periodically (every 30 minutes by default, or manually via `/check`) fetches the latest job listings, deduplicates previously seen jobs, and evaluates each new job against your CV using Gemini AI.
-4. **Instant Notification** — If the match score meets or exceeds your threshold (default `70/100`), the bot immediately notifies you with the match score, summary, matching points, skill gaps, and a direct link to the job posting.
+- **CV Parsing (`PDF`, `DOCX`, `TXT`)** — Upload your CV directly to Telegram for automatic extraction and AI profile summary.
+- **Multi-Source Job Monitoring** — Supports RSS/Atom feeds, JSON job APIs, and public HTML career pages (via Cheerio + Gemini AI).
+- **Keyword Pre-Filter & AI Preferences** — Filter out irrelevant jobs before spending Gemini quota, and customize AI scoring with location/visa/remote preferences.
+- **Rate-Limit Pacing & Retry** — Serialized Gemini queue with configurable delay, automatic retry/backoff on transient `429`/`503`, and clean stop on daily quota exhaustion.
+- **Broken Source Alerts** — Notifies you once if a source fails 3 times in a row (and resets automatically when it recovers).
+- **Job Application Tracker** — One-tap **Mark Applied** button on match notifications, duplicate detection (by `jobKey`, normalized URL, or company + title), paginated `/apps`, search, inline field/status editing, delete confirmation, and CSV import/export.
+- **On-Demand Cover Letter Drafts** — Tap **Draft Cover Letter** on any matched job or tracked application to generate a tailored draft using Gemini AI.
+- **Follow-up & Interview Reminders** — Custom date/time reminders (WIB) and automatic follow-up nudges for `applied` roles.
+- **Telegram Command Autocomplete** — Automatically registers commands via `setMyCommands` on startup.
 
 ## 🚀 Setup & Running
 
@@ -52,6 +57,7 @@ npm test
 | Command | Description |
 |---|---|
 | *(Upload PDF/DOCX/TXT)* | Upload and extract text from your CV automatically |
+| *(Upload `.csv` file)* | Batch import job applications from CSV |
 | `/setcv <text>` | Save your CV from plain text |
 | `/cv` | View your current CV status and AI-generated profile summary |
 | `/addurl <url>` | Add a career page, job board, RSS feed, or JSON API URL |
@@ -59,17 +65,27 @@ npm test
 | `/delurl <id>` | Remove a job source by its ID |
 | `/check` | Scan and match jobs immediately |
 | `/threshold <0-100>` | Set the minimum match score for notifications (default `70`) |
+| `/filters` | View active keyword filters, AI preferences, and follow-up interval |
+| `/filterinclude <kw1, kw2>` | Require at least one keyword before calling Gemini (`-` to clear) |
+| `/filterexclude <kw1, kw2>` | Ignore jobs whose title contains any excluded keyword (`-` to clear) |
+| `/prefs <text>` | Set location/visa/remote/seniority preferences for AI scoring (`-` to clear) |
 | `/status` | View bot status and statistics |
 | `/resetseen` | Clear seen job history so all jobs are re-evaluated on the next check |
 | `/apply <title> \| <company> \| <url>` | Track a job application manually (or tap **Mark Applied** on any match notification) |
-| `/apps [status]` | List saved applications (optionally filter by status) |
-| `/app <id>` | View application details and update status/fields via inline buttons |
+| `/apps [status]` | List saved applications with pagination and optional status filter |
+| `/searchapp <query>` | Search saved applications by title, company, location, URL, or notes |
+| `/app <id>` | View application details, update status/fields, or draft a cover letter |
 | `/appstatus <id> <status> [notes]` | Update application status (`applied`, `screening`, `test`, `interview`, `offer`, `rejected`, `withdrawn`) |
 | `/editapp <id> <field> <value>` | Edit any field (`title`, `company`, `location`, `url`, `notes`, `score`, `status`); use `-` to clear optional fields |
 | `/appnote <id> <notes>` | Add or update notes on an application |
+| `/remindapp <id> <YYYY-MM-DD [HH:MM]> [note]` | Set a custom reminder in WIB (`-` to clear) |
+| `/reminders` | List upcoming custom reminders |
+| `/followupdays <days>` | Set days before auto follow-up reminder for `applied` status (`0` to disable) |
+| `/importapps` | Batch import applications via multi-line pipe text or `.csv` upload |
+| `/exportapps` | Export all tracked applications as a `.csv` file |
 | `/delapp <id>` | Delete a tracked application |
 
 ## 💡 Supported URL Types
-- **RSS / Atom Feeds**: e.g. `https://weworkremotely.com/remote-jobs.rss`
+- **RSS / Atom Feeds**: e.g. `https://weworkremotely.com/remote-jobs.rss`, `https://euremotejobs.com/feed`
 - **JSON Job APIs**: e.g. `https://remotive.com/api/remote-jobs`, `https://www.arbeitnow.com/api/job-board-api`
 - **HTML Career Pages**: Any public career page or job board that allows standard HTTP requests (extracted automatically via Cheerio + Gemini AI).

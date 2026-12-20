@@ -81,6 +81,28 @@ export class BotDatabase {
         FOREIGN KEY (chat_id) REFERENCES users(chat_id) ON DELETE CASCADE
       );
     `);
+
+    // Safe additive migrations for existing databases
+    this.addColumnIfMissing('users', 'include_keywords', "TEXT DEFAULT ''");
+    this.addColumnIfMissing('users', 'exclude_keywords', "TEXT DEFAULT ''");
+    this.addColumnIfMissing('users', 'preferences', "TEXT DEFAULT ''");
+    this.addColumnIfMissing('users', 'followup_days', 'INTEGER NOT NULL DEFAULT 7');
+
+    this.addColumnIfMissing('job_sources', 'consecutive_errors', 'INTEGER NOT NULL DEFAULT 0');
+    this.addColumnIfMissing('job_sources', 'error_alerted', 'INTEGER NOT NULL DEFAULT 0');
+
+    this.addColumnIfMissing('applications', 'reminder_at', 'TEXT');
+    this.addColumnIfMissing('applications', 'reminder_note', "TEXT DEFAULT ''");
+    this.addColumnIfMissing('applications', 'reminder_sent', 'INTEGER NOT NULL DEFAULT 0');
+    this.addColumnIfMissing('applications', 'followup_reminded_at', 'TEXT');
+  }
+
+  addColumnIfMissing(table, column, definition) {
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all();
+    const exists = cols.some((c) => c.name === column);
+    if (!exists) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   ensureUser(chatId) {
@@ -124,6 +146,35 @@ export class BotDatabase {
     const clamped = Math.min(100, Math.max(0, Math.round(Number(threshold))));
     this.db
       .prepare(`UPDATE users SET match_threshold = ? WHERE chat_id = ?`)
+      .run(clamped, String(chatId));
+    return clamped;
+  }
+
+  setUserFilters(chatId, { includeKeywords, excludeKeywords } = {}) {
+    const user = this.ensureUser(chatId);
+    const nextInclude =
+      includeKeywords !== undefined ? String(includeKeywords).trim() : user.include_keywords || '';
+    const nextExclude =
+      excludeKeywords !== undefined ? String(excludeKeywords).trim() : user.exclude_keywords || '';
+    this.db
+      .prepare(`UPDATE users SET include_keywords = ?, exclude_keywords = ? WHERE chat_id = ?`)
+      .run(nextInclude, nextExclude, String(chatId));
+    return this.getUser(chatId);
+  }
+
+  setUserPreferences(chatId, preferences) {
+    this.ensureUser(chatId);
+    this.db
+      .prepare(`UPDATE users SET preferences = ? WHERE chat_id = ?`)
+      .run(String(preferences || '').trim(), String(chatId));
+    return this.getUser(chatId);
+  }
+
+  setUserFollowupDays(chatId, days) {
+    this.ensureUser(chatId);
+    const clamped = Math.min(90, Math.max(0, Math.round(Number(days))));
+    this.db
+      .prepare(`UPDATE users SET followup_days = ? WHERE chat_id = ?`)
       .run(clamped, String(chatId));
     return clamped;
   }
@@ -190,15 +241,38 @@ export class BotDatabase {
 
   updateSourceStatus(sourceId, { sourceType = null, error = null }) {
     const now = new Date().toISOString();
+    const sid = Number(sourceId);
+    if (error) {
+      this.db
+        .prepare(
+          `UPDATE job_sources
+           SET source_type = COALESCE(?, source_type),
+               last_checked_at = ?,
+               last_error = ?,
+               consecutive_errors = COALESCE(consecutive_errors, 0) + 1
+           WHERE id = ?`
+        )
+        .run(sourceType, now, error, sid);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE job_sources
+           SET source_type = COALESCE(?, source_type),
+               last_checked_at = ?,
+               last_error = NULL,
+               consecutive_errors = 0,
+               error_alerted = 0
+           WHERE id = ?`
+        )
+        .run(sourceType, now, sid);
+    }
+    return this.db.prepare(`SELECT * FROM job_sources WHERE id = ?`).get(sid);
+  }
+
+  markSourceErrorAlerted(sourceId) {
     this.db
-      .prepare(
-        `UPDATE job_sources
-         SET source_type = COALESCE(?, source_type),
-             last_checked_at = ?,
-             last_error = ?
-         WHERE id = ?`
-      )
-      .run(sourceType, now, error, Number(sourceId));
+      .prepare(`UPDATE job_sources SET error_alerted = 1 WHERE id = ?`)
+      .run(Number(sourceId));
   }
 
   isJobSeen(chatId, jobKey) {
@@ -334,7 +408,19 @@ export class BotDatabase {
       .get(String(chatId), Number(appId));
   }
 
-  listApplications(chatId, statusFilter = null, limit = 30) {
+  countApplications(chatId, statusFilter = null) {
+    const id = String(chatId);
+    if (statusFilter) {
+      return this.db
+        .prepare(`SELECT COUNT(*) AS count FROM applications WHERE chat_id = ? AND status = ?`)
+        .get(id, String(statusFilter).toLowerCase()).count;
+    }
+    return this.db
+      .prepare(`SELECT COUNT(*) AS count FROM applications WHERE chat_id = ?`)
+      .get(id).count;
+  }
+
+  listApplications(chatId, statusFilter = null, limit = 30, offset = 0) {
     const id = String(chatId);
     if (statusFilter) {
       return this.db
@@ -342,18 +428,125 @@ export class BotDatabase {
           `SELECT * FROM applications
            WHERE chat_id = ? AND status = ?
            ORDER BY updated_at DESC, id DESC
-           LIMIT ?`
+           LIMIT ? OFFSET ?`
         )
-        .all(id, String(statusFilter).toLowerCase(), Number(limit));
+        .all(id, String(statusFilter).toLowerCase(), Number(limit), Number(offset));
     }
     return this.db
       .prepare(
         `SELECT * FROM applications
          WHERE chat_id = ?
          ORDER BY updated_at DESC, id DESC
+         LIMIT ? OFFSET ?`
+      )
+      .all(id, Number(limit), Number(offset));
+  }
+
+  searchApplications(chatId, query, limit = 20) {
+    const q = `%${String(query || '').trim()}%`;
+    return this.db
+      .prepare(
+        `SELECT * FROM applications
+         WHERE chat_id = ?
+           AND (
+             title LIKE ? COLLATE NOCASE
+             OR company LIKE ? COLLATE NOCASE
+             OR location LIKE ? COLLATE NOCASE
+             OR notes LIKE ? COLLATE NOCASE
+             OR url LIKE ? COLLATE NOCASE
+           )
+         ORDER BY updated_at DESC, id DESC
          LIMIT ?`
       )
-      .all(id, Number(limit));
+      .all(String(chatId), q, q, q, q, q, Number(limit));
+  }
+
+  setApplicationReminder(chatId, appId, reminderAtIso, reminderNote = '') {
+    const id = String(chatId);
+    const aid = Number(appId);
+    const existing = this.getApplicationById(id, aid);
+    if (!existing) return null;
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE applications
+         SET reminder_at = ?, reminder_note = ?, reminder_sent = 0, updated_at = ?
+         WHERE chat_id = ? AND id = ?`
+      )
+      .run(reminderAtIso, String(reminderNote || '').trim(), now, id, aid);
+    return this.getApplicationById(id, aid);
+  }
+
+  clearApplicationReminder(chatId, appId) {
+    const id = String(chatId);
+    const aid = Number(appId);
+    const existing = this.getApplicationById(id, aid);
+    if (!existing) return null;
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE applications
+         SET reminder_at = NULL, reminder_note = '', reminder_sent = 0, updated_at = ?
+         WHERE chat_id = ? AND id = ?`
+      )
+      .run(now, id, aid);
+    return this.getApplicationById(id, aid);
+  }
+
+  listUpcomingReminders(chatId, limit = 20) {
+    return this.db
+      .prepare(
+        `SELECT * FROM applications
+         WHERE chat_id = ? AND reminder_at IS NOT NULL AND reminder_sent = 0
+         ORDER BY reminder_at ASC
+         LIMIT ?`
+      )
+      .all(String(chatId), Number(limit));
+  }
+
+  getDueCustomReminders(nowIso = new Date().toISOString()) {
+    return this.db
+      .prepare(
+        `SELECT * FROM applications
+         WHERE reminder_at IS NOT NULL AND reminder_sent = 0 AND reminder_at <= ?
+         ORDER BY reminder_at ASC`
+      )
+      .all(nowIso);
+  }
+
+  markReminderSent(appId) {
+    this.db
+      .prepare(`UPDATE applications SET reminder_sent = 1 WHERE id = ?`)
+      .run(Number(appId));
+  }
+
+  getDueFollowupApplications(nowIso = new Date().toISOString()) {
+    const nowMs = Date.parse(nowIso);
+    const rows = this.db
+      .prepare(
+        `SELECT a.*, u.followup_days
+         FROM applications a
+         JOIN users u ON u.chat_id = a.chat_id
+         WHERE a.status = 'applied'
+           AND a.followup_reminded_at IS NULL
+           AND u.followup_days > 0`
+      )
+      .all();
+
+    return rows.filter((row) => {
+      const appliedMs = Date.parse(row.applied_at);
+      if (Number.isNaN(appliedMs)) return false;
+      const thresholdMs = row.followup_days * 24 * 60 * 60 * 1000;
+      return nowMs - appliedMs >= thresholdMs;
+    });
+  }
+
+  markFollowupReminded(appId, nowIso = new Date().toISOString()) {
+    this.db
+      .prepare(`UPDATE applications SET followup_reminded_at = ? WHERE id = ?`)
+      .run(nowIso, Number(appId));
   }
 
   getApplicationCountsByStatus(chatId) {

@@ -23,7 +23,11 @@ export async function parseCvBuffer(buffer, filename = 'cv.txt', mimeType = '') 
   let rawText = '';
 
   if (ext === '.pdf' || mime === 'application/pdf') {
-    const result = await pdfParse(buffer);
+    // Pass a standalone Uint8Array (byteOffset=0) to avoid pdf-parse/PDF.js v1.10 Buffer bugs on Node 22
+    const standalonePdf = new Uint8Array(
+      buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
+    );
+    const result = await pdfParse(standalonePdf);
     rawText = result.text || '';
   } else if (
     ext === '.docx' ||

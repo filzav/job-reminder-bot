@@ -1,0 +1,196 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { BotDatabase } from '../src/db.js';
+import {
+  checkDueReminders,
+  checkUserJobs,
+  runScheduledCheckAllUsers,
+} from '../src/monitor.js';
+import { GeminiQuotaExhaustedError } from '../src/matcher.js';
+
+test('db migration: upgrades legacy SQLite file DB to WAL mode without losing existing rows', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'job-bot-mig-'));
+  const dbFile = path.join(tmpDir, 'legacy.db');
+
+  try {
+    // Seed a legacy schema lacking the newer filter, error-alert, and reminder columns
+    const raw = new DatabaseSync(dbFile);
+    raw.exec(`
+      CREATE TABLE users (
+        chat_id TEXT PRIMARY KEY,
+        cv_text TEXT,
+        cv_filename TEXT,
+        cv_summary TEXT,
+        cv_updated_at TEXT,
+        match_threshold INTEGER NOT NULL DEFAULT 70,
+        created_at TEXT NOT NULL
+      );
+      CREATE TABLE job_sources (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        url TEXT NOT NULL,
+        label TEXT,
+        source_type TEXT DEFAULT 'auto',
+        last_checked_at TEXT,
+        last_error TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE(chat_id, url)
+      );
+      CREATE TABLE applications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        job_key TEXT,
+        title TEXT NOT NULL,
+        company TEXT DEFAULT '',
+        location TEXT DEFAULT '',
+        url TEXT DEFAULT '',
+        match_score INTEGER,
+        status TEXT NOT NULL DEFAULT 'applied',
+        notes TEXT DEFAULT '',
+        applied_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      INSERT INTO users (chat_id, cv_text, match_threshold, created_at)
+        VALUES ('1001', 'Legacy QA CV text with enough characters', 80, '2026-01-01T00:00:00.000Z');
+      INSERT INTO job_sources (chat_id, url, label, created_at)
+        VALUES ('1001', 'https://legacy.example.com/feed.rss', 'legacy.example.com', '2026-01-01T00:00:00.000Z');
+      INSERT INTO applications (chat_id, title, company, status, applied_at, updated_at)
+        VALUES ('1001', 'QA Engineer', 'Stockbit', 'interview', '2026-01-05T00:00:00.000Z', '2026-01-10T00:00:00.000Z');
+    `);
+    raw.close();
+
+    // Open with BotDatabase -> triggers additive migrations + WAL + indexes
+    const db = new BotDatabase(dbFile, 70);
+    const mode = db.db.prepare('PRAGMA journal_mode').get().journal_mode;
+    assert.equal(String(mode).toLowerCase(), 'wal');
+
+    const user = db.getUser('1001');
+    assert.equal(user.match_threshold, 80);
+    assert.equal(user.include_keywords, '');
+    assert.equal(user.followup_days, 7);
+
+    const sources = db.listJobSources('1001');
+    assert.equal(sources.length, 1);
+    assert.equal(sources[0].consecutive_errors, 0);
+
+    const apps = db.listApplications('1001');
+    assert.equal(apps.length, 1);
+    assert.equal(apps[0].title, 'QA Engineer');
+    assert.equal(apps[0].reminder_sent, 0);
+
+    // Ensure duplicate empty-company check works properly without collapsing distinct companies
+    const dupEmpty1 = db.createApplication('1001', { title: 'SDET', company: '' });
+    const dupEmpty2 = db.createApplication('1001', { title: 'sdet', company: '' });
+    const distinctCompany = db.createApplication('1001', { title: 'SDET', company: 'Fiserv' });
+    assert.equal(dupEmpty1.created, true);
+    assert.equal(dupEmpty2.created, false);
+    assert.equal(distinctCompany.created, true);
+
+    db.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('monitor: skip reasons, detail enrichment, evaluation error tolerance, and multi-user scheduler stop', async () => {
+  const db = new BotDatabase(':memory:', 70);
+
+  // no_cv
+  assert.deepEqual(
+    await checkUserJobs('u1', { db, matcher: {}, notify: async () => {} }),
+    { skipped: true, reason: 'no_cv' }
+  );
+
+  // no_sources
+  db.saveUserCv('u1', { text: 'Senior QA Engineer CV with enough text.', filename: 'cv.pdf' });
+  assert.deepEqual(
+    await checkUserJobs('u1', { db, matcher: {}, notify: async () => {} }),
+    { skipped: true, reason: 'no_sources' }
+  );
+
+  db.addJobSource('u1', 'https://jobs.example.com/list');
+
+  // detailFetcher enriches short description; transient eval error skips job without marking seen
+  let seenDesc = '';
+  let evalAttempts = 0;
+  const res = await checkUserJobs('u1', {
+    db,
+    scraper: async () => ({
+      sourceType: 'rss',
+      finalUrl: 'https://jobs.example.com/list',
+      jobs: [
+        { title: 'Job Detail', url: 'https://jobs.example.com/detail/1', description: 'Short' },
+        { title: 'Job Fail', url: 'https://jobs.example.com/detail/2', description: 'Long enough '.repeat(25) },
+      ],
+    }),
+    detailFetcher: async () => 'Full detailed description with Playwright, TypeScript, and CI/CD.',
+    matcher: {
+      evaluateMatch: async (_cv, job) => {
+        evalAttempts += 1;
+        if (job.title === 'Job Fail') {
+          throw new Error('Temporary Gemini glitch');
+        }
+        seenDesc = job.description;
+        return { score: 85, isMatch: true, summary: 'Match', matchingPoints: [], missingSkills: [] };
+      },
+    },
+    notify: async () => {},
+  });
+  assert.match(seenDesc, /Playwright, TypeScript/);
+  assert.equal(evalAttempts, 2);
+  assert.equal(res.newJobsEvaluated, 1);
+  assert.equal(res.matchesFound, 1);
+  assert.equal(db.getUserStats('u1').seenCount, 1);
+
+  // Multi-user runScheduledCheckAllUsers stops remaining users on GeminiQuotaExhaustedError
+  db.saveUserCv('u2', { text: 'Second user CV with enough text.', filename: 'cv2.pdf' });
+  db.addJobSource('u2', 'https://jobs2.example.com/feed.rss');
+  const origCheck = await runScheduledCheckAllUsers({
+    db,
+    maxJobsPerSource: 2,
+    scraper: async () => {
+      throw new GeminiQuotaExhaustedError('Daily limit reached');
+    },
+    matcher: {},
+    notify: async () => {},
+  });
+  assert.equal(origCheck.length, 1);
+  assert.equal(origCheck[0].quotaExhausted, true);
+
+  db.close();
+});
+
+test('checkDueReminders: isolates send errors and retries failed reminder next run', async () => {
+  const db = new BotDatabase(':memory:', 70);
+  const { application: a1 } = db.createApplication('901', { title: 'Role A', company: 'Co A' });
+  const { application: a2 } = db.createApplication('901', { title: 'Role B', company: 'Co B' });
+  db.setApplicationReminder('901', a1.id, '2026-12-01T00:00:00.000Z', 'First');
+  db.setApplicationReminder('901', a2.id, '2026-12-02T00:00:00.000Z', 'Second');
+
+  const delivered = [];
+  const res1 = await checkDueReminders({
+    db,
+    nowIso: '2026-12-20T00:00:00.000Z',
+    notifyReminder: async (_chatId, app) => {
+      if (app.id === a1.id) throw new Error('Network error');
+      delivered.push(app.id);
+    },
+  });
+  assert.deepEqual(res1, { customSent: 1, followupSent: 0, errors: 1 });
+  assert.deepEqual(delivered, [a2.id]);
+  assert.equal(db.getApplicationById('901', a1.id).reminder_sent, 0);
+  assert.equal(db.getApplicationById('901', a2.id).reminder_sent, 1);
+
+  const res2 = await checkDueReminders({
+    db,
+    nowIso: '2026-12-20T01:00:00.000Z',
+    notifyReminder: async (_chatId, app) => delivered.push(app.id),
+  });
+  assert.deepEqual(res2, { customSent: 1, followupSent: 0, errors: 0 });
+  assert.deepEqual(delivered, [a2.id, a1.id]);
+  db.close();
+});

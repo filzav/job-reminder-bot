@@ -226,6 +226,7 @@ export async function runScheduledCheckAllUsers({
   notifySourceError = null,
   maxJobsPerSource,
   maxFetchBytes,
+  scraper,
 }) {
   const users = db.getAllActiveUsers();
   const results = [];
@@ -237,6 +238,7 @@ export async function runScheduledCheckAllUsers({
       notifySourceError,
       maxJobsPerSource,
       maxFetchBytes,
+      ...(scraper ? { scraper } : {}),
     });
     results.push({ chatId: user.chat_id, ...res });
     if (res.quotaExhausted) {

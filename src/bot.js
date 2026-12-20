@@ -1,6 +1,8 @@
 import { Telegraf, Markup } from 'telegraf';
+import { serializeApplicationsCsv } from './csvUtils.js';
 import {
   escapeHtml,
+  formatLocalDate,
   formatMatchNotification,
   formatShortDate,
   isValidHttpUrl,
@@ -132,8 +134,24 @@ export function createTelegramBot({ token, db, matcher, config }) {
     });
   };
 
-  registerCoreHandlers(bot, { db, matcher, config, notifyUser, notifySourceError });
-  registerApplicationHandlers(bot, { db, matcher, pendingEdits, tzOffset });
+  const sendWeeklyBackup = async (chatId, apps, nowIso = new Date().toISOString()) => {
+    const csv = serializeApplicationsCsv(apps);
+    const today = formatLocalDate(nowIso, tzOffset);
+    const intervalDays = config.autoBackupDays ?? 7;
+    const label =
+      intervalDays === 7 ? 'Auto-backup mingguan' : `Auto-backup (${intervalDays} hari)`;
+    await bot.telegram.sendDocument(
+      chatId,
+      { source: Buffer.from(csv, 'utf8'), filename: `applications-backup-${today}.csv` },
+      {
+        caption: `📦 <b>${label}:</b> ${apps.length} lamaran (${today}).\n<i>Import kembali kapan saja dengan mengirim file ini ke chat · /autobackup off untuk mematikan.</i>`,
+        parse_mode: 'HTML',
+      }
+    );
+  };
 
-  return { bot, notifyUser, notifySourceError, notifyReminder };
+  registerCoreHandlers(bot, { db, matcher, config, notifyUser, notifySourceError });
+  registerApplicationHandlers(bot, { db, matcher, pendingEdits, tzOffset, config });
+
+  return { bot, notifyUser, notifySourceError, notifyReminder, sendWeeklyBackup };
 }

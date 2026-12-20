@@ -13,22 +13,24 @@ flowchart LR
         Entry --> BotCore["src/bot.js (Allowlist + Notifiers)"]
         BotCore --> CoreH["src/bot/handlers/core.js"]
         BotCore --> AppH["src/bot/handlers/applications.js"]
+        AppH --> AppSub["applications/{crud,editor,data,reminders,coverLetter}.js"]
         CoreH --> Formatters["src/bot/formatters.js & helpers.js"]
-        AppH --> Formatters
+        AppSub --> Formatters
         CoreH --> CvParser["src/cvParser.js (PDF / DOCX / TXT)"]
-        AppH --> CsvUtils["src/csvUtils.js (RFC 4180 CSV)"]
+        AppSub --> CsvUtils["src/csvUtils.js (RFC 4180 CSV)"]
 
         Entry -->|"Periodic Timers"| Monitor["src/monitor.js"]
         CoreH -->|"/check"| Monitor
         Monitor --> Scraper["src/jobScraper.js (SSRF + Stream Cap)"]
         Monitor --> Matcher["src/matcher.js (Priority Queue + Retry)"]
-        AppH -->|"Cover Letter (Priority)"| Matcher
+        AppSub -->|"Cover Letter (Priority)"| Matcher
         CoreH -->|"CV Summary (Priority)"| Matcher
 
-        BotCore --> DB["src/db.js (node:sqlite, WAL)"]
+        BotCore --> DB["src/db.js (BotDatabase Composer)"]
+        DB --> DBSub["src/db/{schema,users,sources,applications,reminders}.js"]
         Monitor --> DB
         CoreH --> DB
-        AppH --> DB
+        AppSub --> DB
     end
 
     Scraper -->|"HTTPS (Public IPs Only)"| Sources["RSS / JSON APIs / HTML Career Pages"]
@@ -120,7 +122,7 @@ stateDiagram-v2
 
 ## 4. Database Schema (SQLite)
 
-Initialized in `src/db.js` with `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`, `PRAGMA journal_mode = WAL` (file DBs), and additive `addColumnIfMissing()` migrations so existing `data/bot.db` files upgrade safely on startup.
+Initialized via `src/db/schema.js` (`BotDatabase` in `src/db.js`) with `PRAGMA foreign_keys = ON`, `PRAGMA busy_timeout = 5000`, `PRAGMA journal_mode = WAL` (file DBs), and additive `addColumnIfMissing()` migrations so existing `data/bot.db` files upgrade safely on startup.
 
 ```mermaid
 erDiagram
@@ -140,6 +142,8 @@ erDiagram
         text exclude_keywords
         text preferences
         int followup_days
+        int auto_backup_enabled
+        text last_backup_at
         text created_at
     }
 
@@ -204,5 +208,5 @@ erDiagram
 - **Prompt Injection Defense:** External web/job text and CV text are wrapped in `<untrusted_external_data>` / `<untrusted_cv_data>` delimiters instructing Gemini to treat them strictly as data.
 - **CSV Formula Injection Defense:** `serializeApplicationsCsv()` neutralizes cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with a leading `'` (automatically reversed on re-import).
 - **Gemini Priority Queue:** Interactive requests (`summarizeCv`, `draftCoverLetter`) preempt background `/check` evaluations while preserving the global `GEMINI_MIN_DELAY_MS` spacing.
-- **Concurrency & Shutdown:** Overlap locks guard `checkUserJobs()` (per user), `checkDueReminders()`, and `runAutoCheck()`; `SIGINT`/`SIGTERM` wait up to 5 seconds for in-flight work before closing SQLite.
+- **Concurrency & Shutdown:** Overlap locks guard `checkUserJobs()` (per user), `checkDueReminders()`, `checkDueBackups()`, and `runAutoCheck()`; `SIGINT`/`SIGTERM` wait up to 5 seconds for in-flight work before closing SQLite.
 - **PDF Parsing Compatibility:** `src/cvParser.js` copies PDF input to a standalone `Uint8Array` (`byteOffset = 0`) to avoid `pdf-parse` / PDF.js v1.10 `bad XRef entry` errors on pooled Node 22 `Buffer` slices.

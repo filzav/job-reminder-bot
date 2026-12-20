@@ -9,6 +9,7 @@ import { GeminiQuotaExhaustedError } from './matcher.js';
 const runningUsers = new Set();
 const SOURCE_ERROR_ALERT_THRESHOLD = 3;
 let reminderCheckRunning = false;
+let backupCheckRunning = false;
 
 function parseKeywordList(csv) {
   return String(csv || '')
@@ -284,6 +285,41 @@ export async function checkDueReminders({
     }
   } finally {
     reminderCheckRunning = false;
+  }
+
+  return result;
+}
+
+export async function checkDueBackups({
+  db,
+  sendBackup,
+  backupDays = 7,
+  nowIso = new Date().toISOString(),
+}) {
+  if (backupDays <= 0) {
+    return { skipped: true, reason: 'disabled', sent: 0, errors: 0 };
+  }
+  if (backupCheckRunning) {
+    return { skipped: true, reason: 'already_running', sent: 0, errors: 0 };
+  }
+  backupCheckRunning = true;
+  const result = { sent: 0, errors: 0 };
+
+  try {
+    for (const user of db.getUsersDueWeeklyBackup(backupDays, nowIso)) {
+      try {
+        const apps = db.listApplications(user.chat_id, null, 10_000, 0);
+        if (apps.length === 0) continue;
+        await sendBackup(user.chat_id, apps, nowIso);
+        db.markUserBackupSent(user.chat_id, nowIso);
+        result.sent += 1;
+      } catch (err) {
+        result.errors += 1;
+        console.error(`[Backup] Gagal kirim auto-backup ke chat_id=${user.chat_id}:`, err.message);
+      }
+    }
+  } finally {
+    backupCheckRunning = false;
   }
 
   return result;

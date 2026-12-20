@@ -2,9 +2,10 @@ import { config, validateConfig } from './config.js';
 import { BotDatabase } from './db.js';
 import { JobMatcher } from './matcher.js';
 import { BOT_COMMANDS, createTelegramBot } from './bot.js';
-import { checkDueReminders, runScheduledCheckAllUsers } from './monitor.js';
+import { checkDueBackups, checkDueReminders, runScheduledCheckAllUsers } from './monitor.js';
 
 const REMINDER_INTERVAL_MS = 5 * 60_000;
+const BACKUP_INTERVAL_MS = 60 * 60_000;
 const SHUTDOWN_WAIT_MS = 5_000;
 
 async function main() {
@@ -22,7 +23,7 @@ async function main() {
     minDelayMs: config.geminiMinDelayMs,
     maxRetries: config.geminiMaxRetries,
   });
-  const { bot, notifyUser, notifySourceError, notifyReminder } = createTelegramBot({
+  const { bot, notifyUser, notifySourceError, notifyReminder, sendWeeklyBackup } = createTelegramBot({
     token: config.telegramBotToken,
     db,
     matcher,
@@ -32,6 +33,7 @@ async function main() {
   let shuttingDown = false;
   let activeAutoCheck = null;
   let activeReminderCheck = null;
+  let activeBackupCheck = null;
 
   const intervalMs = config.checkIntervalMinutes * 60_000;
   const runAutoCheck = () => {
@@ -74,15 +76,40 @@ async function main() {
     return activeReminderCheck;
   };
 
+  const runBackupCheck = () => {
+    if (shuttingDown || activeBackupCheck || config.autoBackupDays <= 0) return activeBackupCheck;
+    activeBackupCheck = (async () => {
+      try {
+        const res = await checkDueBackups({
+          db,
+          sendBackup: sendWeeklyBackup,
+          backupDays: config.autoBackupDays,
+        });
+        if (res.sent > 0 || res.errors > 0) {
+          console.log('[Backup] Selesai:', JSON.stringify(res));
+        }
+      } catch (err) {
+        console.error('[Backup] Error:', err);
+      } finally {
+        activeBackupCheck = null;
+      }
+    })();
+    return activeBackupCheck;
+  };
+
   const timer = setInterval(runAutoCheck, intervalMs);
   const reminderTimer = setInterval(runReminderCheck, REMINDER_INTERVAL_MS);
+  const backupTimer =
+    config.autoBackupDays > 0 ? setInterval(runBackupCheck, BACKUP_INTERVAL_MS) : null;
 
   let botStarted = false;
   bot
     .launch(async () => {
       botStarted = true;
+      const backupLabel =
+        config.autoBackupDays > 0 ? `auto-backup tiap ${config.autoBackupDays} hari` : 'auto-backup nonaktif';
       console.log(
-        `🤖 Job Matcher Bot aktif! Auto-check berjalan setiap ${config.checkIntervalMinutes} menit, reminder dicek setiap 5 menit.`
+        `🤖 Job Matcher Bot aktif! Auto-check berjalan setiap ${config.checkIntervalMinutes} menit, reminder dicek setiap 5 menit, ${backupLabel}.`
       );
       try {
         await bot.telegram.setMyCommands(BOT_COMMANDS);
@@ -91,11 +118,13 @@ async function main() {
         console.warn('[Bot] Gagal mendaftarkan setMyCommands:', err.message);
       }
       await runReminderCheck();
+      await runBackupCheck();
     })
     .catch((err) => {
       console.error('❌ Telegram bot error:', err.message);
       clearInterval(timer);
       clearInterval(reminderTimer);
+      if (backupTimer) clearInterval(backupTimer);
       db.close();
       process.exit(1);
     });
@@ -106,6 +135,7 @@ async function main() {
     console.log(`\nMenerima ${signal}, mematikan bot secara rapi...`);
     clearInterval(timer);
     clearInterval(reminderTimer);
+    if (backupTimer) clearInterval(backupTimer);
     if (botStarted) {
       try {
         bot.stop(signal);
@@ -113,7 +143,7 @@ async function main() {
         console.error('[Shutdown] Gagal menghentikan bot:', err.message);
       }
     }
-    const inflight = [activeAutoCheck, activeReminderCheck].filter(Boolean);
+    const inflight = [activeAutoCheck, activeReminderCheck, activeBackupCheck].filter(Boolean);
     if (inflight.length > 0) {
       await Promise.race([
         Promise.allSettled(inflight),

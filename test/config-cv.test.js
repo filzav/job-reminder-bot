@@ -77,6 +77,7 @@ test('config: parses env defaults, zero values, clamping, allowedChatIds, and va
     process.env.GEMINI_MAX_RETRIES = '0';
     process.env.CHECK_INTERVAL_MINUTES = '0';
     process.env.TIMEZONE_OFFSET_HOURS = '99';
+    process.env.AUTO_BACKUP_DAYS = '99';
     process.env.MAX_FETCH_BYTES = '1024';
     process.env.ALLOWED_CHAT_IDS = ' 111 , 222 , , 333 ';
 
@@ -87,8 +88,14 @@ test('config: parses env defaults, zero values, clamping, allowedChatIds, and va
     assert.equal(modCustom.config.geminiMaxRetries, 0);
     assert.equal(modCustom.config.checkIntervalMinutes, 1);
     assert.equal(modCustom.config.timezoneOffsetHours, 14);
+    assert.equal(modCustom.config.autoBackupDays, 90);
     assert.equal(modCustom.config.maxFetchBytes, 64 * 1024);
     assert.deepEqual([...modCustom.config.allowedChatIds], ['111', '222', '333']);
+
+    // 3. AUTO_BACKUP_DAYS=0 disables weekly backup explicitly
+    process.env.AUTO_BACKUP_DAYS = '0';
+    const modDisabledBackup = await import(`../src/config.js?case=nobackup-${Date.now()}`);
+    assert.equal(modDisabledBackup.config.autoBackupDays, 0);
   } finally {
     for (const key of Object.keys(process.env)) {
       if (!(key in prevEnv)) delete process.env[key];

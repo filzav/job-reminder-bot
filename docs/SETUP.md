@@ -28,6 +28,7 @@ CHECK_INTERVAL_MINUTES=30
 DEFAULT_MATCH_THRESHOLD=70
 MAX_JOBS_PER_SOURCE=15
 TIMEZONE_OFFSET_HOURS=7
+AUTO_BACKUP_DAYS=7
 MAX_FETCH_BYTES=3145728
 ALLOWED_CHAT_IDS=
 ```
@@ -129,7 +130,8 @@ Prefer **RSS/JSON feeds** (e.g. `https://euremotejobs.com/feed`, `https://wework
 
 ## 5. Backup & Restore
 
-- **In Telegram:** run `/exportapps` to receive a timestamped `.csv` backup. To restore or migrate, send that `.csv` file back to the bot chat (duplicates are skipped automatically and original timestamps are preserved).
+- **Automatic weekly CSV backup:** By default, the bot sends a CSV backup of your tracked applications to Telegram every 7 days (`AUTO_BACKUP_DAYS=7`, hourly check + startup check) whenever you have at least 1 application. Toggle per chat with `/autobackup on` or `/autobackup off`, or disable globally with `AUTO_BACKUP_DAYS=0`.
+- **Manual export & restore:** run `/exportapps` to receive a timestamped `.csv` backup. To restore or migrate, send that `.csv` file back to the bot chat (duplicates are skipped automatically and original timestamps are preserved).
 - **Database file backup (VM):** `data/bot.db` runs in WAL mode, so either stop the bot briefly before copying `data/bot.db` (plus `-wal`/`-shm` if present) or use SQLite's online backup API.
 
 ---

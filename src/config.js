@@ -26,6 +26,7 @@ export const config = {
   maxJobsPerSource: Math.max(1, parseIntWithDefault(process.env.MAX_JOBS_PER_SOURCE, 15)),
   maxFetchBytes: Math.max(64 * 1024, parseIntWithDefault(process.env.MAX_FETCH_BYTES, 3 * 1024 * 1024)),
   timezoneOffsetHours: Math.min(14, Math.max(-12, parseIntWithDefault(process.env.TIMEZONE_OFFSET_HOURS, 7))),
+  autoBackupDays: Math.min(90, Math.max(0, parseIntWithDefault(process.env.AUTO_BACKUP_DAYS, 7))),
   allowedChatIds: parseAllowedChatIds(process.env.ALLOWED_CHAT_IDS),
 };
 

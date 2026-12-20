@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { BotDatabase } from '../src/db.js';
 import {
+  checkDueBackups,
   checkDueReminders,
   checkUserJobs,
   runScheduledCheckAllUsers,
@@ -72,6 +73,8 @@ test('db migration: upgrades legacy SQLite file DB to WAL mode without losing ex
     assert.equal(user.match_threshold, 80);
     assert.equal(user.include_keywords, '');
     assert.equal(user.followup_days, 7);
+    assert.equal(user.auto_backup_enabled, 1);
+    assert.equal(user.last_backup_at, null);
 
     const sources = db.listJobSources('1001');
     assert.equal(sources.length, 1);
@@ -192,5 +195,70 @@ test('checkDueReminders: isolates send errors and retries failed reminder next r
   });
   assert.deepEqual(res2, { customSent: 1, followupSent: 0, errors: 0 });
   assert.deepEqual(delivered, [a2.id, a1.id]);
+  db.close();
+});
+
+test('checkDueBackups: respects disable flags, empty accounts, interval pacing, and error isolation', async () => {
+  const db = new BotDatabase(':memory:', 70);
+
+  // Disabled globally (backupDays = 0)
+  const disabledRes = await checkDueBackups({
+    db,
+    backupDays: 0,
+    sendBackup: async () => {
+      throw new Error('Should not be called');
+    },
+  });
+  assert.deepEqual(disabledRes, { skipped: true, reason: 'disabled', sent: 0, errors: 0 });
+
+  // u_empty has no applications; u_off opted out; u_fail fails first time; u_ok succeeds
+  db.ensureUser('u_empty');
+  db.createApplication('u_off', { title: 'Opted Out QA', company: 'Co' });
+  db.setUserAutoBackup('u_off', false);
+  db.createApplication('u_fail', { title: 'Fail First QA', company: 'Co1' });
+  db.createApplication('u_ok', { title: 'OK QA', company: 'Co2' });
+
+  const sentTo = [];
+  const res1 = await checkDueBackups({
+    db,
+    backupDays: 7,
+    nowIso: '2026-12-01T00:00:00.000Z',
+    sendBackup: async (chatId, apps) => {
+      if (chatId === 'u_fail') throw new Error('Telegram timeout');
+      sentTo.push({ chatId, count: apps.length });
+    },
+  });
+  assert.deepEqual(res1, { sent: 1, errors: 1 });
+  assert.deepEqual(sentTo, [{ chatId: 'u_ok', count: 1 }]);
+  assert.equal(db.getUser('u_ok').last_backup_at, '2026-12-01T00:00:00.000Z');
+  assert.equal(db.getUser('u_fail').last_backup_at, null);
+
+  // 3 days later: u_fail retries and succeeds; u_ok is not due yet
+  const res2 = await checkDueBackups({
+    db,
+    backupDays: 7,
+    nowIso: '2026-12-04T00:00:00.000Z',
+    sendBackup: async (chatId, apps) => {
+      sentTo.push({ chatId, count: apps.length });
+    },
+  });
+  assert.deepEqual(res2, { sent: 1, errors: 0 });
+  assert.deepEqual(sentTo, [
+    { chatId: 'u_ok', count: 1 },
+    { chatId: 'u_fail', count: 1 },
+  ]);
+
+  // 7 days after u_ok's first backup: u_ok is due again; u_fail is not yet due (only 4 days)
+  const res3 = await checkDueBackups({
+    db,
+    backupDays: 7,
+    nowIso: '2026-12-08T00:00:00.000Z',
+    sendBackup: async (chatId, apps) => {
+      sentTo.push({ chatId, count: apps.length });
+    },
+  });
+  assert.deepEqual(res3, { sent: 1, errors: 0 });
+  assert.equal(sentTo[2].chatId, 'u_ok');
+
   db.close();
 });

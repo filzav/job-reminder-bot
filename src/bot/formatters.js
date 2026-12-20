@@ -79,6 +79,17 @@ export function formatLocalDateTime(iso, offsetHours = 7) {
   return `${yyyy}-${mm}-${dd} ${hh}:${min} ${getTimezoneLabel(offsetHours)}`;
 }
 
+export function formatLocalDate(iso, offsetHours = 7) {
+  if (!iso) return '-';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return String(iso).slice(0, 10);
+  const local = new Date(date.getTime() + offsetHours * 60 * 60 * 1000);
+  const yyyy = local.getUTCFullYear();
+  const mm = String(local.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(local.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}`;
+}
+
 export function formatShortDate(iso) {
   if (!iso) return '-';
   return String(iso).slice(0, 10);

@@ -16,7 +16,8 @@ Complete reference for environment variables, Telegram commands, inline callback
 | `DB_PATH` | No | `./data/bot.db` | SQLite database file path (or `:memory:` for tests). |
 | `MAX_JOBS_PER_SOURCE` | No | `15` | Max unseen jobs evaluated per source per cycle (minimum `1`). |
 | `MAX_FETCH_BYTES` | No | `3145728` | Max bytes read per scraped HTTP response (minimum `65536` = 64 KB). |
-| `TIMEZONE_OFFSET_HOURS` | No | `7` | Offset (`-12` to `14`) used to parse & display reminder times (`7` = WIB, `8` = WITA, `9` = WIT). |
+| `TIMEZONE_OFFSET_HOURS` | No | `7` | Offset (`-12` to `14`) used to parse & display reminder and backup dates (`7` = WIB, `8` = WITA, `9` = WIT). |
+| `AUTO_BACKUP_DAYS` | No | `7` | Interval in days (`0–90`) for automatic CSV backup delivery to Telegram (`0` disables globally). |
 | `ALLOWED_CHAT_IDS` | No | *(empty)* | Comma-separated Telegram chat IDs allowed to use the bot. Strongly recommended in production. |
 
 ---
@@ -38,7 +39,7 @@ Complete reference for environment variables, Telegram commands, inline callback
 | `/delurl <id>` | Deletes a source (strict integer ID) and cascades its `seen_jobs`. |
 | `/check` | Immediately scans all registered sources for unseen matching jobs. |
 | `/threshold <0-100>` | Sets the minimum match score for notifications (strict integer). |
-| `/filters` | Displays active include/exclude keywords, AI preferences, and follow-up interval. |
+| `/filters` | Displays active include/exclude keywords, AI preferences, follow-up interval, and auto-backup status. |
 | `/filterinclude <kw1, kw2>` | Comma-separated keywords; at least one must match title/description/location (`-` clears). |
 | `/filterexclude <kw1, kw2>` | Comma-separated keywords ignored when present in job title (`-` clears). |
 | `/prefs <text>` | Free-text preferences (visa sponsorship, location, remote, seniority) passed to Gemini (`-` clears). |
@@ -62,6 +63,7 @@ Complete reference for environment variables, Telegram commands, inline callback
 | `/followupdays <0-90>` | Days before auto follow-up reminder for `applied` status (`0` disables, default `7`). |
 | `/importapps` | Shows instructions or imports multi-line `Title \| Company \| Location \| URL \| Status \| Notes`. |
 | `/exportapps` | Sends a formula-safe UTF-8 BOM `.csv` backup of all tracked applications. |
+| `/autobackup [on\|off]` | Shows status or toggles automatic weekly CSV backups to Telegram. |
 | `/delapp <id>` | Prompts inline confirmation before deleting an application. |
 
 ### Status & Edit Field Aliases
@@ -121,11 +123,12 @@ When importing a `.csv` file:
 | Module | Key Exports |
 |---|---|
 | `src/config.js` | `config`, `validateConfig()` |
-| `src/db.js` | `BotDatabase` (users, sources, `seen_jobs`, `applications`, `createApplicationsBatch()`, reminders, filters, stats) |
+| `src/db.js` | `BotDatabase` composer (re-assembles `src/db/{schema,users,sources,applications,reminders}.js`) |
+| `src/db/*` | `schema.js` (DDL, WAL, migrations, indexes), `users.js` (profile, prefs, backup schedule, stats), `sources.js` (sources & `seen_jobs`), `applications.js` (CRUD, dedup, batch, search), `reminders.js` (custom & follow-up reminders) |
 | `src/cvParser.js` | `parseCvBuffer(buffer, filename, mimeType)`, `normalizeText(text)` |
 | `src/csvUtils.js` | `serializeApplicationsCsv(apps)`, `parseCsvRecords(csvText)`, `parseBatchPipeLines(text)` |
 | `src/jobScraper.js` | `scrapeJobsFromSource(url, opts)`, `fetchJobDetailText(url, maxChars, maxBytes)`, `assertSafePublicUrl(url, opts)`, `isBlockedIp(ip)`, `isBlockedHostname(host)`, `stripHtml(html)`, `resolveUrl`, `resolveHttpUrl`, `normalizeUrlForCompare`, `buildJobKey`, `extractHtmlDigest`, `parseJsonJobs` |
 | `src/matcher.js` | `JobMatcher` (`summarizeCv`, `extractJobsFromPage`, `evaluateMatch`, `draftCoverLetter`), `GeminiQuotaExhaustedError`, `parseRetryDelayMs(err)` |
-| `src/monitor.js` | `checkUserJobs(chatId, deps)`, `runScheduledCheckAllUsers(deps)`, `checkDueReminders(deps)`, `matchesKeywordFilters(job, inc, exc)` |
-| `src/bot.js` | `createTelegramBot({ token, db, matcher, config })`, plus re-exports of `BOT_COMMANDS`, `APPLICATION_STATUSES`, `EDITABLE_FIELDS`, `normalizeApplicationStatus`, `normalizeApplicationEditField`, `parseReminderDateTime`, `formatMatchNotification`, `formatApplicationDetail`, `formatApplicationList` |
-| `src/bot/*` | `constants.js`, `formatters.js`, `helpers.js`, `handlers/core.js`, `handlers/applications.js` |
+| `src/monitor.js` | `checkUserJobs(chatId, deps)`, `runScheduledCheckAllUsers(deps)`, `checkDueReminders(deps)`, `checkDueBackups(deps)`, `matchesKeywordFilters(job, inc, exc)` |
+| `src/bot.js` | `createTelegramBot({ token, db, matcher, config })` (`notifyUser`, `notifySourceError`, `notifyReminder`, `sendWeeklyBackup`), plus re-exports of `BOT_COMMANDS`, `APPLICATION_STATUSES`, `EDITABLE_FIELDS`, `normalizeApplicationStatus`, `normalizeApplicationEditField`, `parseReminderDateTime`, `formatMatchNotification`, `formatApplicationDetail`, `formatApplicationList` |
+| `src/bot/*` | `constants.js`, `formatters.js`, `helpers.js`, `handlers/core.js`, `handlers/applications.js`, `handlers/applications/{crud,editor,data,reminders,coverLetter}.js` |

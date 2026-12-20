@@ -84,6 +84,16 @@ export async function sendChatActionSafe(ctx, action = 'typing') {
   }
 }
 
+export async function editMessageIgnoreNotModified(ctx, text, extra, logLabel = 'pesan') {
+  try {
+    await ctx.editMessageText(text, extra);
+  } catch (err) {
+    if (!String(err.message).includes('not modified')) {
+      console.error(`[Bot] Gagal ${logLabel}:`, err.message);
+    }
+  }
+}
+
 export async function safeEditMessage(ctx, chatId, messageId, text, extra = {}) {
   const safeText =
     text.length > MAX_TELEGRAM_MSG_LEN ? `${text.slice(0, MAX_TELEGRAM_MSG_LEN - 1)}…` : text;

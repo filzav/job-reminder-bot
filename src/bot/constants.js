@@ -28,6 +28,7 @@ export const BOT_COMMANDS = [
   { command: 'followupdays', description: 'Atur hari auto follow-up (0=mati)' },
   { command: 'importapps', description: 'Import batch lamaran (teks/CSV)' },
   { command: 'exportapps', description: 'Export semua lamaran ke CSV' },
+  { command: 'autobackup', description: 'Atur auto-backup CSV mingguan' },
   { command: 'delapp', description: 'Hapus lamaran berdasarkan ID' },
   { command: 'help', description: 'Lihat panduan lengkap semua perintah' },
 ];

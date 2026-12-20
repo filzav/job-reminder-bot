@@ -25,7 +25,7 @@ function createTestHarness({ allowedChatIds = new Set(), matcher = null } = {}) 
     draftCoverLetter: async () => 'Dear Hiring Team, I bring 7 years of QA automation experience.',
   };
 
-  const { bot, notifyUser, notifySourceError, notifyReminder } = createTelegramBot({
+  const { bot, notifyUser, notifySourceError, notifyReminder, sendWeeklyBackup } = createTelegramBot({
     token: '123456:TESTTOKEN',
     db,
     matcher: defaultMatcher,
@@ -34,6 +34,7 @@ function createTestHarness({ allowedChatIds = new Set(), matcher = null } = {}) 
       maxJobsPerSource: 5,
       maxFetchBytes: 1024 * 1024,
       timezoneOffsetHours: 7,
+      autoBackupDays: 7,
       allowedChatIds,
     },
   });
@@ -134,6 +135,7 @@ function createTestHarness({ allowedChatIds = new Set(), matcher = null } = {}) 
     notifyUser,
     notifySourceError,
     notifyReminder,
+    sendWeeklyBackup,
     sendCommand,
     sendCallback,
     sendDocument,
@@ -320,6 +322,24 @@ test('E2E Telegram: application tracker full lifecycle (apply, dedup, pagination
   const docCall = h.calls.find((c) => c.method === 'sendDocument');
   assert.ok(docCall, 'Expected sendDocument call for /exportapps');
   assert.match(docCall.payload.document.filename, /^applications-.*\.csv$/);
+
+  // /autobackup toggle & status + weekly backup document helper
+  await h.sendCommand(20, '/autobackup');
+  assert.match(h.lastText(), /Aktif \(setiap <b>7 hari<\/b>\)/);
+  await h.sendCommand(20, '/autobackup invalid');
+  assert.match(h.lastText(), /Format:/);
+  await h.sendCommand(20, '/autobackup off');
+  assert.match(h.lastText(), /dinonaktifkan/);
+  assert.equal(h.db.getUser('20').auto_backup_enabled, 0);
+  await h.sendCommand(20, '/autobackup on');
+  assert.match(h.lastText(), /diaktifkan/);
+  assert.equal(h.db.getUser('20').auto_backup_enabled, 1);
+
+  const allApps = h.db.listApplications('20', null, 100, 0);
+  await h.sendWeeklyBackup('20', allApps, '2026-12-19T18:00:00.000Z'); // 2026-12-20 01:00 WIB
+  const backupCall = h.calls.filter((c) => c.method === 'sendDocument').pop();
+  assert.equal(backupCall.payload.document.filename, 'applications-backup-2026-12-20.csv');
+  assert.match(backupCall.payload.caption, /Auto-backup mingguan/);
 
   // Delete confirmation via /delapp -> cancel -> confirm
   await h.sendCommand(20, '/delapp 2');

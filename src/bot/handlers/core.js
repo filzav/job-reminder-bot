@@ -49,6 +49,13 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
 
   const sendFiltersView = async (ctx) => {
     const user = db.ensureUser(ctx.chat.id);
+    const backupDays = config.autoBackupDays ?? 7;
+    const backupStatus =
+      backupDays <= 0
+        ? 'Nonaktif (global)'
+        : user.auto_backup_enabled
+        ? `Aktif (${backupDays} hari)`
+        : 'Nonaktif';
     return ctx.reply(
       [
         '🎛️ <b>Filter & Preferensi</b>',
@@ -57,12 +64,14 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
         `Exclude (judul): ${user.exclude_keywords ? `<code>${escapeHtml(user.exclude_keywords)}</code>` : '<i>tidak diatur</i>'}`,
         `Preferensi AI: ${user.preferences ? `<blockquote>${escapeHtml(truncate(user.preferences, 600))}</blockquote>` : '<i>tidak diatur</i>'}`,
         `Auto follow-up: <b>${user.followup_days > 0 ? `${user.followup_days} hari` : 'Nonaktif'}</b>`,
+        `Auto-backup CSV: <b>${backupStatus}</b>`,
         '',
         '<i>Contoh ubah (kirim <code>-</code> untuk hapus):</i>',
         '<code>/filterinclude qa, sdet, automation</code>',
         '<code>/filterexclude intern, sales, designer</code>',
         '<code>/prefs Visa sponsorship Europe, senior QA</code>',
         '<code>/followupdays 7</code>',
+        '<code>/autobackup off</code>',
       ].join('\n'),
       { parse_mode: 'HTML' }
     );
@@ -230,6 +239,7 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
         '<code>/followupdays &lt;hari&gt;</code> — Auto follow-up untuk status Applied (0=mati)',
         '<code>/importapps</code> — Import batch lamaran (teks multi-baris atau upload .csv)',
         '<code>/exportapps</code> — Export semua lamaran ke file CSV',
+        '<code>/autobackup [on|off]</code> — Atur auto-backup CSV mingguan',
         '<code>/delapp &lt;id&gt;</code> — Hapus lamaran',
       ].join('\n'),
       { parse_mode: 'HTML' }

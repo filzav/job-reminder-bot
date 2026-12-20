@@ -27,9 +27,9 @@ flowchart LR
 - **CV Parsing (`PDF`, `DOCX`, `TXT`, `MD`)** — upload your CV directly in Telegram with AI profile summary (`pdf-parse` + `mammoth`).
 - **Multi-Source Monitoring** — supports RSS/Atom feeds, JSON job APIs, and public HTML career pages with SSRF protection and streaming size limits.
 - **Quota-Friendly AI Matching** — keyword pre-filters before Gemini, rate-limit pacing, retry/backoff on transient `429`/`503`, priority queue for interactive actions, and clean stop on daily quota exhaustion.
-- **Application Tracker** — one-tap **Mark Applied**, duplicate detection, paginated `/apps`, search, inline edit/status updates, delete confirmation, custom & auto follow-up reminders, and formula-safe CSV import/export.
+- **Application Tracker** — one-tap **Mark Applied**, duplicate detection, paginated `/apps`, search, inline edit/status updates, delete confirmation, custom & auto follow-up reminders, formula-safe CSV import/export, and automatic weekly CSV backup to Telegram (`/autobackup`).
 - **On-Demand Cover Letters** — tap **Draft Cover Letter** on any match notification or tracked application.
-- **Hardened & Tested** — optional `ALLOWED_CHAT_IDS` allowlist, prompt-injection delimiters, broken source error alerts, `setMyCommands` autocomplete, **ESLint**, and **38 unit / integration / E2E tests**.
+- **Hardened & Tested** — optional `ALLOWED_CHAT_IDS` allowlist, prompt-injection delimiters, broken source error alerts, `setMyCommands` autocomplete, **ESLint**, and **40 unit / integration / E2E tests**.
 
 ## 🚀 Quick Start
 
@@ -56,12 +56,18 @@ job-matcher-bot/
 ├── src/
 │   ├── index.js              # Entry point, timers, setMyCommands, graceful shutdown
 │   ├── config.js             # Environment config & validation
-│   ├── db.js                 # SQLite WAL database, migrations, indexes, CRUD
+│   ├── db.js                 # BotDatabase composer (SQLite WAL, chmod 0600)
+│   ├── db/
+│   │   ├── schema.js         # DDL, WAL setup, additive migrations, indexes
+│   │   ├── users.js          # Users, filters, preferences, backup schedule, stats
+│   │   ├── sources.js        # Job sources & seen_jobs repository
+│   │   ├── applications.js   # Application CRUD, dedup, batch import, search
+│   │   └── reminders.js      # Custom & auto follow-up reminder queries
 │   ├── cvParser.js           # PDF / DOCX / TXT / MD extraction
 │   ├── csvUtils.js           # Formula-safe RFC 4180 CSV & pipe batch parser
 │   ├── jobScraper.js         # SSRF-safe HTTP fetcher, RSS/JSON/HTML parser
 │   ├── matcher.js            # Gemini AI client, priority queue, retry/backoff
-│   ├── monitor.js            # Job scan loop, pre-filter, error alerts, reminders
+│   ├── monitor.js            # Job scan loop, pre-filter, error alerts, reminders, backups
 │   ├── bot.js                # Bot setup, allowlist middleware, notifiers, re-exports
 │   └── bot/
 │       ├── constants.js      # Commands, statuses, editable fields, aliases
@@ -69,7 +75,13 @@ job-matcher-bot/
 │       ├── helpers.js        # File download, safe edits, pending edit TTL, batch import
 │       └── handlers/
 │           ├── core.js       # CV, URL, filter, prefs, threshold, status, /check
-│           └── applications.js # Tracker commands, inline actions, cover letter, reminders
+│           ├── applications.js # Application handler composer
+│           └── applications/
+│               ├── crud.js         # /apply, /apps, /searchapp, /app, /delapp, pagination
+│               ├── editor.js       # /appstatus, /appnote, /editapp, /cancel, inline editor
+│               ├── data.js         # /exportapps, /importapps, /autobackup
+│               ├── reminders.js    # /remindapp, /reminders, /followupdays
+│               └── coverLetter.js  # On-demand AI cover letter actions
 ├── test/
 │   ├── bot.test.js           # Core unit & security/regression tests
 │   ├── config-cv.test.js     # Config & real PDF/DOCX/MD parser tests
@@ -93,6 +105,7 @@ job-matcher-bot/
 | `/apply <title> \| <company> \| <url>` | Add an application manually |
 | `/remindapp <id> <YYYY-MM-DD [HH:MM]> [note]` | Schedule an interview or follow-up reminder |
 | `/exportapps` | Export all tracked applications as a `.csv` backup |
+| `/autobackup [on\|off]` | Check status or toggle automatic weekly CSV backups |
 | `/help` | Full command list inside Telegram |
 
 Full command and callback reference: **[docs/API.md](docs/API.md)**.

@@ -2,6 +2,9 @@ import { Telegraf, Markup } from 'telegraf';
 import { parseCvBuffer, normalizeText } from './cvParser.js';
 import { checkUserJobs } from './monitor.js';
 
+const MAX_CV_BYTES = 10 * 1024 * 1024;
+const MAX_TELEGRAM_MSG_LEN = 4000;
+
 export function escapeHtml(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -10,41 +13,81 @@ export function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function truncate(str, maxLen) {
+  const s = String(str || '');
+  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+}
+
+function isValidHttpUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string' || rawUrl.length > 2048) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
 export function formatMatchNotification(job, evaluation, source) {
   const scoreEmoji = evaluation.score >= 85 ? '🔥' : '✅';
   const lines = [
     `${scoreEmoji} <b>Lowongan Cocok Ditemukan! (${evaluation.score}/100)</b>`,
     '',
-    `💼 <b>Posisi:</b> ${escapeHtml(job.title)}`,
+    `💼 <b>Posisi:</b> ${escapeHtml(truncate(job.title, 200))}`,
   ];
 
-  if (job.company) lines.push(`🏢 <b>Perusahaan:</b> ${escapeHtml(job.company)}`);
-  if (job.location) lines.push(`📍 <b>Lokasi:</b> ${escapeHtml(job.location)}`);
-  if (source?.label) lines.push(`🌐 <b>Sumber:</b> ${escapeHtml(source.label)}`);
+  if (job.company) lines.push(`🏢 <b>Perusahaan:</b> ${escapeHtml(truncate(job.company, 120))}`);
+  if (job.location) lines.push(`📍 <b>Lokasi:</b> ${escapeHtml(truncate(job.location, 120))}`);
+  if (source?.label) lines.push(`🌐 <b>Sumber:</b> ${escapeHtml(truncate(source.label, 120))}`);
 
   if (evaluation.summary) {
-    lines.push('', `📝 <b>Ringkasan:</b>\n${escapeHtml(evaluation.summary)}`);
+    lines.push('', `📝 <b>Ringkasan:</b>\n${escapeHtml(truncate(evaluation.summary, 1200))}`);
   }
 
   if (evaluation.matchingPoints?.length > 0) {
     lines.push('', '✨ <b>Kenapa Cocok dengan CV Kamu:</b>');
-    for (const point of evaluation.matchingPoints) {
-      lines.push(`• ${escapeHtml(point)}`);
+    for (const point of evaluation.matchingPoints.slice(0, 3)) {
+      lines.push(`• ${escapeHtml(truncate(point, 350))}`);
     }
   }
 
   if (evaluation.missingSkills?.length > 0) {
     lines.push('', '⚠️ <b>Perlu Diperhatikan / Gap Skill:</b>');
-    for (const skill of evaluation.missingSkills) {
-      lines.push(`• ${escapeHtml(skill)}`);
+    for (const skill of evaluation.missingSkills.slice(0, 3)) {
+      lines.push(`• ${escapeHtml(truncate(skill, 350))}`);
     }
   }
 
-  return lines.join('\n');
+  return lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN);
+}
+
+async function safeEditMessage(ctx, chatId, messageId, text, extra = {}) {
+  const safeText = text.length > MAX_TELEGRAM_MSG_LEN ? `${text.slice(0, MAX_TELEGRAM_MSG_LEN - 1)}…` : text;
+  try {
+    await ctx.telegram.editMessageText(chatId, messageId, undefined, safeText, extra);
+  } catch (err) {
+    console.error('[Bot] Gagal edit pesan, mencoba reply baru:', err.message);
+    try {
+      await ctx.reply(safeText, extra);
+    } catch (replyErr) {
+      console.error('[Bot] Gagal kirim reply fallback:', replyErr.message);
+    }
+  }
 }
 
 export function createTelegramBot({ token, db, matcher, config }) {
   const bot = new Telegraf(token);
+
+  bot.catch(async (err, ctx) => {
+    console.error(`[Bot] Unhandled error pada update ${ctx?.updateType || 'unknown'}:`, err);
+    try {
+      if (ctx?.chat?.id) {
+        await ctx.reply('⚠️ Terjadi kendala internal saat memproses perintah. Silakan coba lagi sebentar.');
+      }
+    } catch (replyErr) {
+      console.error('[Bot] Gagal mengirim pesan error ke user:', replyErr.message);
+    }
+  });
 
   const notifyUser = async (chatId, job, evaluation, source) => {
     const message = formatMatchNotification(job, evaluation, source);
@@ -53,7 +96,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
       disable_web_page_preview: true,
     };
 
-    if (job.url && /^https?:\/\//i.test(job.url)) {
+    if (isValidHttpUrl(job.url)) {
       extra.reply_markup = Markup.inlineKeyboard([
         [Markup.button.url('🔗 Buka Lowongan', job.url)],
       ]).reply_markup;
@@ -113,21 +156,33 @@ export function createTelegramBot({ token, db, matcher, config }) {
     const filename = doc.file_name || 'cv';
     const mimeType = doc.mime_type || '';
 
-    if (doc.file_size && doc.file_size > 10 * 1024 * 1024) {
+    if (doc.file_size && doc.file_size > MAX_CV_BYTES) {
       return ctx.reply('❌ Ukuran file terlalu besar (maksimal 10 MB).');
     }
 
-    const statusMsg = await ctx.reply(`⏳ Membaca CV <b>${escapeHtml(filename)}</b>...`, {
+    const statusMsg = await ctx.reply(`⏳ Membaca CV <b>${escapeHtml(truncate(filename, 120))}</b>...`, {
       parse_mode: 'HTML',
     });
 
     try {
       const fileLink = await ctx.telegram.getFileLink(doc.file_id);
-      const response = await fetch(fileLink.href);
-      if (!response.ok) {
-        throw new Error(`Gagal mengunduh file dari Telegram (HTTP ${response.status}).`);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20_000);
+      let buffer;
+      try {
+        const response = await fetch(fileLink.href, { signal: controller.signal });
+        if (!response.ok) {
+          throw new Error(`Gagal mengunduh file dari Telegram (HTTP ${response.status}).`);
+        }
+        buffer = Buffer.from(await response.arrayBuffer());
+      } finally {
+        clearTimeout(timer);
       }
-      const buffer = Buffer.from(await response.arrayBuffer());
+
+      if (buffer.byteLength > MAX_CV_BYTES) {
+        throw new Error('Ukuran file terlalu besar (maksimal 10 MB).');
+      }
+
       const cvText = await parseCvBuffer(buffer, filename, mimeType);
 
       let cvSummary = '';
@@ -145,29 +200,25 @@ export function createTelegramBot({ token, db, matcher, config }) {
 
       const replyLines = [
         `✅ <b>CV berhasil disimpan!</b>`,
-        `📄 File: <code>${escapeHtml(filename)}</code> (${cvText.length.toLocaleString('id-ID')} karakter)`,
+        `📄 File: <code>${escapeHtml(truncate(filename, 120))}</code> (${cvText.length.toLocaleString('id-ID')} karakter)`,
       ];
       if (cvSummary) {
-        replyLines.push('', '🧠 <b>Profil yang Terbaca:</b>', escapeHtml(cvSummary));
+        replyLines.push('', '🧠 <b>Profil yang Terbaca:</b>', escapeHtml(truncate(cvSummary, 2500)));
       }
       replyLines.push(
         '',
         'Selanjutnya tambah URL lowongan pakai <code>/addurl &lt;url&gt;</code> atau ketik <code>/check</code> kalau URL sudah terdaftar.'
       );
 
-      await ctx.telegram.editMessageText(
-        ctx.chat.id,
-        statusMsg.message_id,
-        undefined,
-        replyLines.join('\n'),
-        { parse_mode: 'HTML' }
-      );
+      await safeEditMessage(ctx, ctx.chat.id, statusMsg.message_id, replyLines.join('\n'), {
+        parse_mode: 'HTML',
+      });
     } catch (err) {
-      await ctx.telegram.editMessageText(
+      await safeEditMessage(
+        ctx,
         ctx.chat.id,
         statusMsg.message_id,
-        undefined,
-        `❌ Gagal memproses CV: ${escapeHtml(err.message)}`,
+        `❌ Gagal memproses CV: ${escapeHtml(truncate(err.message, 500))}`,
         { parse_mode: 'HTML' }
       );
     }
@@ -184,30 +235,36 @@ export function createTelegramBot({ token, db, matcher, config }) {
     }
 
     const statusMsg = await ctx.reply('⏳ Menyimpan & menganalisis CV kamu...');
-    let cvSummary = '';
     try {
-      cvSummary = await matcher.summarizeCv(cleaned);
+      let cvSummary = '';
+      try {
+        cvSummary = await matcher.summarizeCv(cleaned);
+      } catch (err) {
+        console.error('[Bot] Gagal meringkas CV:', err.message);
+      }
+
+      db.saveUserCv(ctx.chat.id, {
+        text: cleaned,
+        filename: 'manual-text-cv.txt',
+        summary: cvSummary,
+      });
+
+      const lines = [`✅ <b>CV teks berhasil disimpan!</b> (${cleaned.length} karakter)`];
+      if (cvSummary) {
+        lines.push('', '🧠 <b>Profil yang Terbaca:</b>', escapeHtml(truncate(cvSummary, 2500)));
+      }
+      await safeEditMessage(ctx, ctx.chat.id, statusMsg.message_id, lines.join('\n'), {
+        parse_mode: 'HTML',
+      });
     } catch (err) {
-      console.error('[Bot] Gagal meringkas CV:', err.message);
+      await safeEditMessage(
+        ctx,
+        ctx.chat.id,
+        statusMsg.message_id,
+        `❌ Gagal menyimpan CV: ${escapeHtml(truncate(err.message, 500))}`,
+        { parse_mode: 'HTML' }
+      );
     }
-
-    db.saveUserCv(ctx.chat.id, {
-      text: cleaned,
-      filename: 'manual-text-cv.txt',
-      summary: cvSummary,
-    });
-
-    const lines = [`✅ <b>CV teks berhasil disimpan!</b> (${cleaned.length} karakter)`];
-    if (cvSummary) {
-      lines.push('', '🧠 <b>Profil yang Terbaca:</b>', escapeHtml(cvSummary));
-    }
-    await ctx.telegram.editMessageText(
-      ctx.chat.id,
-      statusMsg.message_id,
-      undefined,
-      lines.join('\n'),
-      { parse_mode: 'HTML' }
-    );
   });
 
   bot.command('cv', async (ctx) => {
@@ -295,12 +352,12 @@ export function createTelegramBot({ token, db, matcher, config }) {
 
   bot.command('delurl', async (ctx) => {
     const arg = ctx.message.text.replace(/^\/delurl(@\w+)?\s*/i, '').trim();
-    const id = parseInt(arg, 10);
-    if (!id) {
+    if (!/^\d+$/.test(arg)) {
       return ctx.reply('Format: <code>/delurl &lt;id&gt;</code> (lihat ID di /listurl).', {
         parse_mode: 'HTML',
       });
     }
+    const id = Number.parseInt(arg, 10);
 
     const removed = db.removeJobSource(ctx.chat.id, id);
     if (!removed) {
@@ -385,10 +442,10 @@ export function createTelegramBot({ token, db, matcher, config }) {
     });
 
     if (result.skipped && result.reason === 'already_running') {
-      return ctx.telegram.editMessageText(
+      return safeEditMessage(
+        ctx,
         ctx.chat.id,
         statusMsg.message_id,
-        undefined,
         '⏳ Pengecekan untuk akun kamu masih berjalan, tunggu sebentar ya.'
       );
     }
@@ -403,17 +460,21 @@ export function createTelegramBot({ token, db, matcher, config }) {
     if (result.sourceErrors.length > 0) {
       lines.push('', '⚠️ <b>Beberapa sumber gagal diakses:</b>');
       for (const e of result.sourceErrors.slice(0, 5)) {
-        lines.push(`• ${escapeHtml(e.url)}: ${escapeHtml(e.error)}`);
+        lines.push(`• ${escapeHtml(truncate(e.url, 150))}: ${escapeHtml(truncate(e.error, 250))}`);
       }
     }
 
-    await ctx.telegram.editMessageText(
-      ctx.chat.id,
-      statusMsg.message_id,
-      undefined,
-      lines.join('\n'),
-      { parse_mode: 'HTML', disable_web_page_preview: true }
-    );
+    if (result.notifyErrors?.length > 0) {
+      lines.push('', '⚠️ <b>Beberapa notifikasi gagal dikirim (akan dicoba ulang):</b>');
+      for (const e of result.notifyErrors.slice(0, 5)) {
+        lines.push(`• ${escapeHtml(truncate(e.title, 120))}: ${escapeHtml(truncate(e.error, 200))}`);
+      }
+    }
+
+    await safeEditMessage(ctx, ctx.chat.id, statusMsg.message_id, lines.join('\n'), {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    });
   });
 
   return { bot, notifyUser };

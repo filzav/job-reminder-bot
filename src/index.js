@@ -1,17 +1,8 @@
-import cron from 'node-cron';
 import { config, validateConfig } from './config.js';
 import { BotDatabase } from './db.js';
 import { JobMatcher } from './matcher.js';
 import { createTelegramBot } from './bot.js';
 import { runScheduledCheckAllUsers } from './monitor.js';
-
-function buildCronExpression(intervalMinutes) {
-  if (intervalMinutes < 60) {
-    return `*/${intervalMinutes} * * * *`;
-  }
-  const hours = Math.max(1, Math.round(intervalMinutes / 60));
-  return `0 */${hours} * * *`;
-}
 
 async function main() {
   validateConfig();
@@ -25,8 +16,8 @@ async function main() {
     config,
   });
 
-  const cronExpr = buildCronExpression(config.checkIntervalMinutes);
-  const task = cron.schedule(cronExpr, async () => {
+  const intervalMs = config.checkIntervalMinutes * 60_000;
+  const runAutoCheck = async () => {
     console.log(`[Scheduler] Menjalankan auto-check (${new Date().toISOString()})...`);
     try {
       const results = await runScheduledCheckAllUsers({
@@ -39,21 +30,43 @@ async function main() {
     } catch (err) {
       console.error('[Scheduler] Error:', err);
     }
-  });
+  };
 
-  bot.launch().catch((err) => {
-    console.error('❌ Telegram bot error:', err.message);
-    process.exit(1);
-  });
-  console.log(
-    `🤖 Job Matcher Bot aktif! Auto-check berjalan setiap ${config.checkIntervalMinutes} menit (cron: "${cronExpr}").`
-  );
+  const timer = setInterval(runAutoCheck, intervalMs);
 
+  let botStarted = false;
+  bot
+    .launch(() => {
+      botStarted = true;
+      console.log(
+        `🤖 Job Matcher Bot aktif! Auto-check berjalan setiap ${config.checkIntervalMinutes} menit.`
+      );
+    })
+    .catch((err) => {
+      console.error('❌ Telegram bot error:', err.message);
+      clearInterval(timer);
+      db.close();
+      process.exit(1);
+    });
+
+  let shuttingDown = false;
   const shutdown = (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`\nMenerima ${signal}, mematikan bot...`);
-    task.stop();
-    bot.stop(signal);
-    db.close();
+    clearInterval(timer);
+    if (botStarted) {
+      try {
+        bot.stop(signal);
+      } catch (err) {
+        console.error('[Shutdown] Gagal menghentikan bot:', err.message);
+      }
+    }
+    try {
+      db.close();
+    } catch (err) {
+      console.error('[Shutdown] Gagal menutup database:', err.message);
+    }
     process.exit(0);
   };
 

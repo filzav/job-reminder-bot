@@ -17,7 +17,7 @@ function safeJsonParse(text, fallback) {
 }
 
 export class JobMatcher {
-  constructor(apiKey, model = 'gemini-2.5-flash') {
+  constructor(apiKey, model = 'gemini-3.5-flash-lite') {
     this.ai = new GoogleGenAI({ apiKey });
     this.model = model;
   }
@@ -134,14 +134,17 @@ ${jobContext.slice(0, 8_000)}`;
       },
     });
 
-    const parsed = safeJsonParse(response.text, {
-      score: 0,
-      summary: 'Gagal menganalisis kecocokan.',
-      matchingPoints: [],
-      missingSkills: [],
-    });
+    const parsed = safeJsonParse(response.text, null);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || parsed.score === undefined) {
+      throw new Error('Respons JSON evaluasi dari Gemini tidak valid atau terpotong.');
+    }
 
-    const score = Math.min(100, Math.max(0, Math.round(Number(parsed.score) || 0)));
+    const numericScore = Number(parsed.score);
+    if (Number.isNaN(numericScore)) {
+      throw new Error('Skor evaluasi dari Gemini bukan angka yang valid.');
+    }
+
+    const score = Math.min(100, Math.max(0, Math.round(numericScore)));
     return {
       score,
       isMatch: score >= threshold,

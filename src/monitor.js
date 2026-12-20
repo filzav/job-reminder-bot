@@ -1,4 +1,9 @@
-import { buildJobKey, fetchJobDetailText, scrapeJobsFromSource } from './jobScraper.js';
+import {
+  buildJobKey,
+  fetchJobDetailText,
+  normalizeUrlForCompare,
+  scrapeJobsFromSource,
+} from './jobScraper.js';
 
 const runningUsers = new Set();
 
@@ -33,6 +38,7 @@ export async function checkUserJobs(
     skipped: false,
     sourcesChecked: 0,
     sourceErrors: [],
+    notifyErrors: [],
     newJobsEvaluated: 0,
     matchesFound: 0,
   };
@@ -58,18 +64,24 @@ export async function checkUserJobs(
         continue;
       }
 
+      const finalUrl = scraped.finalUrl || source.url;
+      const normalizedSourceUrl = normalizeUrlForCompare(source.url);
+      const normalizedFinalUrl = normalizeUrlForCompare(finalUrl);
+
       for (const job of scraped.jobs || []) {
-        const jobKey = buildJobKey(source.url, job);
+        const jobKey = buildJobKey(source.url, job, finalUrl);
         if (db.isJobSeen(id, jobKey)) {
           continue;
         }
 
         let enrichedJob = { ...job };
-        if (
-          (!enrichedJob.description || enrichedJob.description.length < 180) &&
-          enrichedJob.url &&
-          enrichedJob.url !== source.url
-        ) {
+        const normalizedJobUrl = normalizeUrlForCompare(enrichedJob.url);
+        const hasOwnDetailUrl =
+          Boolean(normalizedJobUrl) &&
+          normalizedJobUrl !== normalizedSourceUrl &&
+          normalizedJobUrl !== normalizedFinalUrl;
+
+        if ((!enrichedJob.description || enrichedJob.description.length < 180) && hasOwnDetailUrl) {
           const detailText = await detailFetcher(enrichedJob.url);
           if (detailText && detailText.length > (enrichedJob.description || '').length) {
             enrichedJob.description = detailText;
@@ -90,6 +102,19 @@ export async function checkUserJobs(
 
         summary.newJobsEvaluated += 1;
 
+        if (evaluation.isMatch) {
+          try {
+            await notify(id, enrichedJob, evaluation, source);
+          } catch (err) {
+            const message = err?.message || String(err);
+            console.error(`[Monitor] Gagal mengirim notif job "${enrichedJob.title}":`, message);
+            summary.notifyErrors.push({ title: enrichedJob.title, error: message });
+            // Do not mark as seen so delivery can be retried on the next check
+            continue;
+          }
+          summary.matchesFound += 1;
+        }
+
         db.markJobSeen(id, {
           sourceId: source.id,
           jobKey,
@@ -99,11 +124,6 @@ export async function checkUserJobs(
           matchScore: evaluation.score,
           notified: evaluation.isMatch,
         });
-
-        if (evaluation.isMatch) {
-          summary.matchesFound += 1;
-          await notify(id, enrichedJob, evaluation, source);
-        }
       }
     }
   } finally {

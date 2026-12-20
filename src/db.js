@@ -52,7 +52,8 @@ export class BotDatabase {
         notified INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
         UNIQUE(chat_id, job_key),
-        FOREIGN KEY (chat_id) REFERENCES users(chat_id) ON DELETE CASCADE
+        FOREIGN KEY (chat_id) REFERENCES users(chat_id) ON DELETE CASCADE,
+        FOREIGN KEY (source_id) REFERENCES job_sources(id) ON DELETE CASCADE
       );
     `);
   }
@@ -139,10 +140,19 @@ export class BotDatabase {
   }
 
   removeJobSource(chatId, sourceId) {
+    const id = String(chatId);
+    const sid = Number(sourceId);
     const result = this.db
       .prepare(`DELETE FROM job_sources WHERE chat_id = ? AND id = ?`)
-      .run(String(chatId), Number(sourceId));
-    return result.changes > 0;
+      .run(id, sid);
+    if (result.changes > 0) {
+      // Also clean up seen_jobs for existing SQLite DBs created before the source_id FK existed
+      this.db
+        .prepare(`DELETE FROM seen_jobs WHERE chat_id = ? AND source_id = ?`)
+        .run(id, sid);
+      return true;
+    }
+    return false;
   }
 
   updateSourceStatus(sourceId, { sourceType = null, error = null }) {

@@ -33,12 +33,29 @@ export function resolveUrl(href, baseUrl) {
   }
 }
 
-export function buildJobKey(sourceUrl, job) {
-  const normalizedJobUrl = (job.url || '').trim().replace(/#.*$/, '');
-  const base =
-    normalizedJobUrl && normalizedJobUrl !== sourceUrl
-      ? normalizedJobUrl.toLowerCase()
-      : `${sourceUrl.toLowerCase()}::${(job.title || '').trim().toLowerCase()}::${(job.company || '').trim().toLowerCase()}`;
+export function normalizeUrlForCompare(rawUrl) {
+  const trimmed = String(rawUrl || '').trim().replace(/#.*$/, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname.length > 1 ? parsed.pathname.replace(/\/+$/, '') : parsed.pathname;
+    return `${parsed.origin}${pathname}${parsed.search}`.toLowerCase();
+  } catch {
+    return trimmed.replace(/\/+$/, '').toLowerCase();
+  }
+}
+
+export function buildJobKey(sourceUrl, job, finalUrl = '') {
+  const normalizedJobUrl = normalizeUrlForCompare(job.url);
+  const normalizedSourceUrl = normalizeUrlForCompare(sourceUrl);
+  const normalizedFinalUrl = normalizeUrlForCompare(finalUrl);
+  const hasUniqueJobUrl =
+    Boolean(normalizedJobUrl) &&
+    normalizedJobUrl !== normalizedSourceUrl &&
+    (!normalizedFinalUrl || normalizedJobUrl !== normalizedFinalUrl);
+  const base = hasUniqueJobUrl
+    ? normalizedJobUrl
+    : `${normalizedSourceUrl}::${(job.title || '').trim().toLowerCase()}::${(job.company || '').trim().toLowerCase()}`;
   return crypto.createHash('sha256').update(base).digest('hex').slice(0, 32);
 }
 
@@ -68,6 +85,18 @@ export function extractHtmlDigest(html, baseUrl, maxChars = 18_000) {
   return digest.slice(0, maxChars);
 }
 
+function extractStringField(value, ...nestedKeys) {
+  if (typeof value === 'string') return value.trim();
+  if (value && typeof value === 'object') {
+    for (const key of nestedKeys) {
+      if (typeof value[key] === 'string' && value[key].trim()) {
+        return value[key].trim();
+      }
+    }
+  }
+  return '';
+}
+
 export function parseJsonJobs(jsonData, baseUrl) {
   let items = [];
   if (Array.isArray(jsonData)) {
@@ -86,21 +115,22 @@ export function parseJsonJobs(jsonData, baseUrl) {
     .map((item) => {
       if (!item || typeof item !== 'object') return null;
       const title =
-        item.title || item.name || item.position || item.job_title || item.role || item.text || '';
+        extractStringField(item.title, 'name', 'text') ||
+        extractStringField(item.name) ||
+        extractStringField(item.position) ||
+        extractStringField(item.job_title) ||
+        extractStringField(item.role) ||
+        extractStringField(item.text);
       if (!title) return null;
 
       const company =
-        item.company_name ||
-        item.company ||
-        item.organization ||
-        (typeof item.company === 'object' ? item.company?.name : '') ||
-        '';
+        extractStringField(item.company_name) ||
+        extractStringField(item.company, 'name', 'title') ||
+        extractStringField(item.organization, 'name', 'title');
       const location =
-        item.candidate_required_location ||
-        item.location?.name ||
-        (typeof item.location === 'string' ? item.location : '') ||
-        item.categories?.location ||
-        '';
+        extractStringField(item.candidate_required_location) ||
+        extractStringField(item.location, 'name', 'text', 'label') ||
+        extractStringField(item.categories?.location);
       const rawUrl =
         item.url || item.absolute_url || item.hostedUrl || item.apply_url || item.link || '';
       const url = resolveUrl(rawUrl, baseUrl) || baseUrl;
@@ -113,9 +143,9 @@ export function parseJsonJobs(jsonData, baseUrl) {
       const description = stripHtml(rawDesc).slice(0, 6_000);
 
       return {
-        title: String(title).trim(),
-        company: String(company || '').trim(),
-        location: String(location || '').trim(),
+        title,
+        company,
+        location,
         url,
         description,
       };
@@ -162,27 +192,45 @@ export async function scrapeJobsFromSource(sourceUrl, { extractJobsWithAi, maxJo
   const { text, contentType, finalUrl } = await fetchWithTimeout(sourceUrl);
   const trimmed = text.trim();
 
-  // 1. RSS / Atom Feed
+  // 1. RSS / Atom Feed (avoid misclassifying XHTML pages as feeds)
+  const looksLikeHtmlDoc =
+    contentType.includes('text/html') ||
+    contentType.includes('application/xhtml+xml') ||
+    /<!doctype\s+html/i.test(trimmed.slice(0, 500)) ||
+    /<html[\s>]/i.test(trimmed.slice(0, 500));
+
   const looksLikeFeed =
-    contentType.includes('rss') ||
-    contentType.includes('atom') ||
-    contentType.includes('xml') ||
-    /^<\?xml/i.test(trimmed) ||
-    /^<rss[\s>]/i.test(trimmed) ||
-    /^<feed[\s>]/i.test(trimmed);
+    !looksLikeHtmlDoc &&
+    (contentType.includes('rss') ||
+      contentType.includes('atom') ||
+      contentType.includes('xml') ||
+      /^<\?xml/i.test(trimmed) ||
+      /^<rss[\s>]/i.test(trimmed) ||
+      /^<feed[\s>]/i.test(trimmed));
 
   if (looksLikeFeed) {
-    const feed = await rssParser.parseString(text);
-    const jobs = (feed.items || []).slice(0, maxJobs).map((item) => ({
-      title: (item.title || 'Untitled Role').trim(),
-      company: (item.creator || item.author || feed.title || '').trim(),
-      location: '',
-      url: resolveUrl(item.link || item.guid, finalUrl) || finalUrl,
-      description: stripHtml(
-        item['content:encoded'] || item.content || item.contentSnippet || item.summary || ''
-      ).slice(0, 6_000),
-    }));
-    return { sourceType: 'rss', jobs };
+    try {
+      const feed = await rssParser.parseString(text);
+      const jobs = (feed.items || []).slice(0, maxJobs).map((item) => {
+        const candidateUrl =
+          item.link ||
+          (typeof item.guid === 'string' && /^https?:\/\//i.test(item.guid.trim())
+            ? item.guid.trim()
+            : '');
+        return {
+          title: (item.title || 'Untitled Role').trim(),
+          company: (item.creator || item.author || feed.title || '').trim(),
+          location: '',
+          url: resolveUrl(candidateUrl, finalUrl) || finalUrl,
+          description: stripHtml(
+            item['content:encoded'] || item.content || item.contentSnippet || item.summary || ''
+          ).slice(0, 6_000),
+        };
+      });
+      return { sourceType: 'rss', finalUrl, jobs };
+    } catch {
+      // Fall through to JSON/HTML parsing if XML wasn't a valid RSS/Atom feed
+    }
   }
 
   // 2. JSON Job API (e.g., Remotive, Arbeitnow, Greenhouse, Lever)
@@ -195,7 +243,7 @@ export async function scrapeJobsFromSource(sourceUrl, { extractJobsWithAi, maxJo
     try {
       const parsed = JSON.parse(text);
       const jobs = parseJsonJobs(parsed, finalUrl).slice(0, maxJobs);
-      return { sourceType: 'json', jobs };
+      return { sourceType: 'json', finalUrl, jobs };
     } catch {
       // Fall through to HTML parsing if JSON parse fails
     }
@@ -204,7 +252,7 @@ export async function scrapeJobsFromSource(sourceUrl, { extractJobsWithAi, maxJo
   // 3. Regular HTML Career Page / Job Board -> Cheerio digest + Gemini structured extraction
   const digest = extractHtmlDigest(text, finalUrl);
   if (typeof extractJobsWithAi !== 'function') {
-    return { sourceType: 'html', jobs: [] };
+    return { sourceType: 'html', finalUrl, jobs: [] };
   }
 
   const extracted = await extractJobsWithAi(digest, finalUrl, maxJobs);
@@ -219,5 +267,5 @@ export async function scrapeJobsFromSource(sourceUrl, { extractJobsWithAi, maxJo
       description: String(j.description || '').trim().slice(0, 6_000),
     }));
 
-  return { sourceType: 'html', jobs };
+  return { sourceType: 'html', finalUrl, jobs };
 }

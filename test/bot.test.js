@@ -2,9 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BotDatabase } from '../src/db.js';
 import { parseCvBuffer } from '../src/cvParser.js';
-import { buildJobKey, extractHtmlDigest, parseJsonJobs } from '../src/jobScraper.js';
+import { buildJobKey, extractHtmlDigest, parseJsonJobs, scrapeJobsFromSource } from '../src/jobScraper.js';
 import { checkUserJobs } from '../src/monitor.js';
 import { formatMatchNotification } from '../src/bot.js';
+import { JobMatcher } from '../src/matcher.js';
 
 test('BotDatabase: CRUD users, CV, job sources, and seen jobs', () => {
   const db = new BotDatabase(':memory:', 70);
@@ -47,8 +48,20 @@ test('BotDatabase: CRUD users, CV, job sources, and seen jobs', () => {
   assert.equal(db.resetSeenJobs('12345'), 1);
   assert.equal(db.isJobSeen('12345', 'job-hash-1'), false);
 
+  db.markJobSeen('12345', {
+    sourceId: add1.source.id,
+    jobKey: 'job-hash-cascade',
+    title: 'Backend Engineer',
+    company: 'Acme',
+    url: 'https://example.com/jobs/2',
+    matchScore: 80,
+    notified: true,
+  });
+  assert.equal(db.isJobSeen('12345', 'job-hash-cascade'), true);
+
   assert.equal(db.removeJobSource('12345', add1.source.id), true);
   assert.equal(db.listJobSources('12345').length, 0);
+  assert.equal(db.isJobSeen('12345', 'job-hash-cascade'), false);
 
   db.close();
 });
@@ -189,4 +202,149 @@ test('monitor checkUserJobs: notifies only matching unseen jobs and deduplicates
   assert.equal(notifications.length, 1);
 
   db.close();
+});
+
+test('parseJsonJobs: extracts nested company and location objects without [object Object]', () => {
+  const jobs = parseJsonJobs(
+    [
+      {
+        title: 'QA Engineer',
+        company: { name: 'Acme Corp' },
+        location: { name: 'Jakarta, ID' },
+        url: 'https://acme.com/jobs/qa',
+        description: '<p>Test automation</p>',
+      },
+    ],
+    'https://acme.com/api/jobs'
+  );
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].company, 'Acme Corp');
+  assert.equal(jobs[0].location, 'Jakarta, ID');
+});
+
+test('buildJobKey: prevents collisions when sourceUrl redirects to finalUrl', () => {
+  const keyA = buildJobKey(
+    'https://example.com/careers',
+    { title: 'Job A', company: 'Co', url: 'https://www.example.com/careers/' },
+    'https://www.example.com/careers/'
+  );
+  const keyB = buildJobKey(
+    'https://example.com/careers',
+    { title: 'Job B', company: 'Co', url: 'https://www.example.com/careers/' },
+    'https://www.example.com/careers/'
+  );
+  assert.notEqual(keyA, keyB);
+});
+
+test('scrapeJobsFromSource: ignores non-URL RSS guid and handles XHTML fallback', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async (url) => {
+      if (url.includes('rss')) {
+        return new Response(
+          `<?xml version="1.0"?><rss version="2.0"><channel><title>Feed</title><item><title>Dev</title><guid isPermaLink="false">job-123</guid><description>Desc</description></item></channel></rss>`,
+          { status: 200, headers: { 'content-type': 'application/rss+xml' } }
+        );
+      }
+      return new Response(
+        `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE html><html><head><title>Careers</title></head><body><a href="/jobs/1">Backend Dev</a></body></html>`,
+        { status: 200, headers: { 'content-type': 'application/xhtml+xml' } }
+      );
+    };
+
+    const rssRes = await scrapeJobsFromSource('https://example.com/feed.rss');
+    assert.equal(rssRes.sourceType, 'rss');
+    assert.equal(rssRes.jobs[0].url, 'https://example.com/feed.rss');
+
+    const xhtmlRes = await scrapeJobsFromSource('https://example.com/careers', {
+      extractJobsWithAi: async () => [{ title: 'Backend Dev', url: 'https://example.com/jobs/1' }],
+    });
+    assert.equal(xhtmlRes.sourceType, 'html');
+    assert.equal(xhtmlRes.jobs.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('monitor checkUserJobs: retries notification on failure, avoids aborting loop, and skips refetching finalUrl', async () => {
+  const db = new BotDatabase(':memory:', 70);
+  db.saveUserCv('777', { text: 'Backend Node.js Developer CV with sufficient length.', filename: 'cv.pdf' });
+  db.addJobSource('777', 'https://example.com/careers');
+
+  let detailFetches = 0;
+  const fakeScraper = async () => ({
+    sourceType: 'html',
+    finalUrl: 'https://www.example.com/careers/',
+    jobs: [
+      { title: 'Job One', company: 'Co', url: 'https://www.example.com/careers/', description: 'Short' },
+      { title: 'Job Two', company: 'Co', url: 'https://www.example.com/careers/', description: 'Short' },
+    ],
+  });
+  const fakeDetailFetcher = async () => {
+    detailFetches += 1;
+    return 'Should not fetch listing page';
+  };
+  const fakeMatcher = {
+    async evaluateMatch(_cv, job) {
+      return { score: 90, isMatch: true, summary: job.title, matchingPoints: [], missingSkills: [] };
+    },
+  };
+
+  let failFirst = true;
+  const sent = [];
+  const fakeNotify = async (_chatId, job) => {
+    if (failFirst && job.title === 'Job One') {
+      failFirst = false;
+      throw new Error('Telegram 429');
+    }
+    sent.push(job.title);
+  };
+
+  const run1 = await checkUserJobs('777', {
+    db,
+    matcher: fakeMatcher,
+    notify: fakeNotify,
+    scraper: fakeScraper,
+    detailFetcher: fakeDetailFetcher,
+  });
+  assert.equal(detailFetches, 0);
+  assert.equal(run1.notifyErrors.length, 1);
+  assert.equal(run1.matchesFound, 1);
+  assert.deepEqual(sent, ['Job Two']);
+
+  // Job One was NOT marked seen, so second run retries and delivers it
+  const run2 = await checkUserJobs('777', {
+    db,
+    matcher: fakeMatcher,
+    notify: fakeNotify,
+    scraper: fakeScraper,
+    detailFetcher: fakeDetailFetcher,
+  });
+  assert.equal(run2.matchesFound, 1);
+  assert.deepEqual(sent, ['Job Two', 'Job One']);
+
+  db.close();
+});
+
+test('JobMatcher.evaluateMatch: throws on malformed JSON response', async () => {
+  const matcher = new JobMatcher('fake-key');
+  matcher.ai = {
+    models: {
+      generateContent: async () => ({ text: 'not valid json at all' }),
+    },
+  };
+  await assert.rejects(
+    () => matcher.evaluateMatch('cv text', { title: 'Dev', description: 'desc' }, 70),
+    /tidak valid/
+  );
+});
+
+test('formatMatchNotification: truncates oversized fields to stay within Telegram limit', () => {
+  const huge = 'A'.repeat(5000);
+  const msg = formatMatchNotification(
+    { title: huge, company: huge, location: huge },
+    { score: 92, summary: huge, matchingPoints: [huge, huge, huge], missingSkills: [huge, huge, huge] },
+    { label: huge }
+  );
+  assert.ok(msg.length <= 4000, `Expected <= 4000, got ${msg.length}`);
 });

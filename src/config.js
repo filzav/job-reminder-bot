@@ -1,13 +1,18 @@
 import 'dotenv/config';
 
+function parseIntWithDefault(value, fallback) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isNaN(parsed) ? fallback : parsed;
+}
+
 export const config = {
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
   geminiApiKey: process.env.GEMINI_API_KEY || '',
   geminiModel: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
-  checkIntervalMinutes: Math.max(1, parseInt(process.env.CHECK_INTERVAL_MINUTES || '30', 10) || 30),
-  defaultMatchThreshold: Math.min(100, Math.max(0, parseInt(process.env.DEFAULT_MATCH_THRESHOLD || '70', 10) || 70)),
+  checkIntervalMinutes: Math.max(1, parseIntWithDefault(process.env.CHECK_INTERVAL_MINUTES, 30)),
+  defaultMatchThreshold: Math.min(100, Math.max(0, parseIntWithDefault(process.env.DEFAULT_MATCH_THRESHOLD, 70))),
   dbPath: process.env.DB_PATH || './data/bot.db',
-  maxJobsPerSource: Math.max(1, parseInt(process.env.MAX_JOBS_PER_SOURCE || '15', 10) || 15),
+  maxJobsPerSource: Math.max(1, parseIntWithDefault(process.env.MAX_JOBS_PER_SOURCE, 15)),
 };
 
 export function validateConfig() {

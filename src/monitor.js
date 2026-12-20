@@ -153,7 +153,7 @@ export async function checkUserJobs(
           continue;
         }
 
-        let enrichedJob = { ...job };
+        const enrichedJob = { ...job };
         const normalizedJobUrl = normalizeUrlForCompare(enrichedJob.url);
         const hasOwnDetailUrl =
           Boolean(normalizedJobUrl) &&

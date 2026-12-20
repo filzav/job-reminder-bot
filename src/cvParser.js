@@ -20,7 +20,7 @@ export async function parseCvBuffer(buffer, filename = 'cv.txt', mimeType = '') 
   const ext = path.extname(filename || '').toLowerCase();
   const mime = (mimeType || '').toLowerCase();
 
-  let rawText = '';
+  let rawText;
 
   if (ext === '.pdf' || mime === 'application/pdf') {
     // Pass a standalone Uint8Array (byteOffset=0) to avoid pdf-parse/PDF.js v1.10 Buffer bugs on Node 22

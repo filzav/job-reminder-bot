@@ -36,6 +36,9 @@ test('BotDatabase: CRUD users, CV, job sources, and seen jobs', () => {
   assert.equal(add1.added, true);
   const addDup = db.addJobSource('12345', 'https://example.com/careers');
   assert.equal(addDup.added, false);
+  const addDupSlashHash = db.addJobSource('12345', 'https://EXAMPLE.com/careers/#open');
+  assert.equal(addDupSlashHash.added, false);
+  assert.equal(addDupSlashHash.source.id, add1.source.id);
 
   assert.equal(db.listJobSources('12345').length, 1);
 
@@ -484,10 +487,29 @@ test('BotDatabase applications: CRUD, idempotency on jobKey, filters, and surviv
   assert.equal(dup.created, false);
   assert.equal(dup.application.id, first.application.id);
 
-  // Manual applications with null jobKey should not collide
-  const manual1 = db.createApplication('321', { title: 'SDET', company: 'Beta' });
+  // Manual applications with null jobKey should not collide when distinct,
+  // but duplicates by URL or (company + title) must be rejected
+  const manual1 = db.createApplication('321', {
+    title: 'SDET',
+    company: 'Beta',
+    url: 'https://beta.com/jobs/1',
+  });
+  const manualDupUrl = db.createApplication('321', {
+    title: 'SDET (Updated Title)',
+    company: 'Beta Corp',
+    url: 'https://BETA.com/jobs/1/#apply',
+  });
+  const manualDupName = db.createApplication('321', {
+    title: '  sdet  ',
+    company: 'beta',
+    url: '',
+  });
   const manual2 = db.createApplication('321', { title: 'Backend Dev', company: 'Gamma' });
   assert.equal(manual1.created, true);
+  assert.equal(manualDupUrl.created, false);
+  assert.equal(manualDupUrl.application.id, manual1.application.id);
+  assert.equal(manualDupName.created, false);
+  assert.equal(manualDupName.application.id, manual1.application.id);
   assert.equal(manual2.created, true);
 
   // Deleting job source must NOT delete tracked applications

@@ -1,6 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { normalizeUrlForCompare } from './jobScraper.js';
+
+function normalizeTextForCompare(str) {
+  return String(str || '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
 
 export class BotDatabase {
   constructor(dbPath = './data/bot.db', defaultThreshold = 70) {
@@ -122,7 +130,15 @@ export class BotDatabase {
 
   addJobSource(chatId, url, label = null) {
     this.ensureUser(chatId);
-    const normalizedUrl = url.trim();
+    const id = String(chatId);
+    const cleanUrl = url.trim().replace(/#.*$/, '');
+    const comparable = normalizeUrlForCompare(cleanUrl);
+    const existingSources = this.listJobSources(id);
+    const duplicate = existingSources.find((s) => normalizeUrlForCompare(s.url) === comparable);
+    if (duplicate) {
+      return { added: false, source: duplicate };
+    }
+
     const now = new Date().toISOString();
     try {
       const result = this.db
@@ -130,7 +146,7 @@ export class BotDatabase {
           `INSERT INTO job_sources (chat_id, url, label, created_at)
            VALUES (?, ?, ?, ?)`
         )
-        .run(String(chatId), normalizedUrl, label || new URL(normalizedUrl).hostname, now);
+        .run(id, cleanUrl, label || new URL(cleanUrl).hostname, now);
       return {
         added: true,
         source: this.db
@@ -143,7 +159,7 @@ export class BotDatabase {
           added: false,
           source: this.db
             .prepare(`SELECT * FROM job_sources WHERE chat_id = ? AND url = ?`)
-            .get(String(chatId), normalizedUrl),
+            .get(id, cleanUrl),
         };
       }
       throw err;
@@ -236,22 +252,57 @@ export class BotDatabase {
     return { sourcesCount, seenCount, matchedCount, applicationsCount };
   }
 
+  findDuplicateApplication(chatId, { jobKey = null, title = '', company = '', url = '' } = {}) {
+    const id = String(chatId);
+    if (jobKey) {
+      const byKey = this.db
+        .prepare(`SELECT * FROM applications WHERE chat_id = ? AND job_key = ?`)
+        .get(id, jobKey);
+      if (byKey) return byKey;
+    }
+
+    const normUrl = normalizeUrlForCompare(url);
+    const normTitle = normalizeTextForCompare(title);
+    const normCompany = normalizeTextForCompare(company);
+
+    const rows = this.db
+      .prepare(`SELECT * FROM applications WHERE chat_id = ? ORDER BY id ASC`)
+      .all(id);
+
+    for (const row of rows) {
+      if (normUrl && row.url && normalizeUrlForCompare(row.url) === normUrl) {
+        return row;
+      }
+      if (
+        normTitle &&
+        normalizeTextForCompare(row.title) === normTitle &&
+        normalizeTextForCompare(row.company) === normCompany
+      ) {
+        return row;
+      }
+    }
+
+    return null;
+  }
+
   createApplication(
     chatId,
     { jobKey = null, title, company = '', location = '', url = '', matchScore = null, status = 'applied', notes = '' }
   ) {
     this.ensureUser(chatId);
     const id = String(chatId);
-    const now = new Date().toISOString();
-    if (jobKey) {
-      const existing = this.db
-        .prepare(`SELECT * FROM applications WHERE chat_id = ? AND job_key = ?`)
-        .get(id, jobKey);
-      if (existing) {
-        return { created: false, application: existing };
-      }
+    const cleanUrl = String(url || '').trim().replace(/#.*$/, '');
+    const existing = this.findDuplicateApplication(id, {
+      jobKey,
+      title,
+      company,
+      url: cleanUrl,
+    });
+    if (existing) {
+      return { created: false, application: existing };
     }
 
+    const now = new Date().toISOString();
     const result = this.db
       .prepare(
         `INSERT INTO applications
@@ -264,7 +315,7 @@ export class BotDatabase {
         String(title || '').trim(),
         String(company || '').trim(),
         String(location || '').trim(),
-        String(url || '').trim(),
+        cleanUrl,
         matchScore ?? null,
         String(status || 'applied').trim().toLowerCase(),
         String(notes || '').trim(),

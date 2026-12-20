@@ -584,8 +584,11 @@ export function createTelegramBot({ token, db, matcher, config }) {
       });
     }
 
-    const { application } = db.createApplication(ctx.chat.id, { title, company, url });
-    await ctx.reply(formatApplicationDetail(application), {
+    const { created, application } = db.createApplication(ctx.chat.id, { title, company, url });
+    const header = created
+      ? ''
+      : `ℹ️ <b>Lamaran ini sudah ada di daftar kamu (#${application.id})</b> — tidak ditambahkan ulang.\n\n`;
+    await ctx.reply(`${header}${formatApplicationDetail(application)}`, {
       parse_mode: 'HTML',
       disable_web_page_preview: true,
       reply_markup: buildApplicationKeyboard(application),

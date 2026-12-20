@@ -116,7 +116,7 @@ export async function checkUserJobs(
 
         if (evaluation.isMatch) {
           try {
-            await notify(id, enrichedJob, evaluation, source);
+            await notify(id, enrichedJob, evaluation, source, jobKey);
           } catch (err) {
             const message = err?.message || String(err);
             console.error(`[Monitor] Gagal mengirim notif job "${enrichedJob.title}":`, message);

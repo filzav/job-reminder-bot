@@ -4,7 +4,12 @@ import { BotDatabase } from '../src/db.js';
 import { parseCvBuffer } from '../src/cvParser.js';
 import { buildJobKey, extractHtmlDigest, parseJsonJobs, scrapeJobsFromSource } from '../src/jobScraper.js';
 import { checkUserJobs } from '../src/monitor.js';
-import { formatMatchNotification } from '../src/bot.js';
+import {
+  formatApplicationDetail,
+  formatApplicationList,
+  formatMatchNotification,
+  normalizeApplicationStatus,
+} from '../src/bot.js';
 import {
   GeminiQuotaExhaustedError,
   JobMatcher,
@@ -47,7 +52,12 @@ test('BotDatabase: CRUD users, CV, job sources, and seen jobs', () => {
   assert.equal(db.isJobSeen('12345', 'job-hash-2'), false);
 
   const stats = db.getUserStats('12345');
-  assert.deepEqual(stats, { sourcesCount: 1, seenCount: 1, matchedCount: 1 });
+  assert.deepEqual(stats, {
+    sourcesCount: 1,
+    seenCount: 1,
+    matchedCount: 1,
+    applicationsCount: 0,
+  });
 
   assert.equal(db.resetSeenJobs('12345'), 1);
   assert.equal(db.isJobSeen('12345', 'job-hash-1'), false);
@@ -448,5 +458,107 @@ test('monitor checkUserJobs: stops immediately on GeminiQuotaExhaustedError with
   const sources = db.listJobSources('555');
   assert.equal(sources[0].last_error, null);
 
+  db.close();
+});
+
+test('BotDatabase applications: CRUD, idempotency on jobKey, filters, and survives source removal', () => {
+  const db = new BotDatabase(':memory:', 70);
+  const { source } = db.addJobSource('321', 'https://jobs.example.com/feed.rss');
+
+  // Create from notified job (idempotent on jobKey)
+  const first = db.createApplication('321', {
+    jobKey: 'abc123def456',
+    title: 'Senior QA Engineer',
+    company: 'Acme',
+    url: 'https://jobs.example.com/1',
+    matchScore: 88,
+  });
+  assert.equal(first.created, true);
+  assert.equal(first.application.status, 'applied');
+
+  const dup = db.createApplication('321', {
+    jobKey: 'abc123def456',
+    title: 'Senior QA Engineer',
+    company: 'Acme',
+  });
+  assert.equal(dup.created, false);
+  assert.equal(dup.application.id, first.application.id);
+
+  // Manual applications with null jobKey should not collide
+  const manual1 = db.createApplication('321', { title: 'SDET', company: 'Beta' });
+  const manual2 = db.createApplication('321', { title: 'Backend Dev', company: 'Gamma' });
+  assert.equal(manual1.created, true);
+  assert.equal(manual2.created, true);
+
+  // Deleting job source must NOT delete tracked applications
+  assert.equal(db.removeJobSource('321', source.id), true);
+  assert.equal(db.listApplications('321').length, 3);
+
+  // Update status and notes
+  const updated = db.updateApplicationStatus(
+    '321',
+    first.application.id,
+    'interview',
+    'User interview Selasa 14:00'
+  );
+  assert.equal(updated.status, 'interview');
+  assert.equal(updated.notes, 'User interview Selasa 14:00');
+
+  const updatedNote = db.updateApplicationNotes('321', first.application.id, 'Final round Jumat');
+  assert.equal(updatedNote.notes, 'Final round Jumat');
+  assert.equal(updatedNote.status, 'interview');
+
+  assert.equal(db.listApplications('321', 'interview').length, 1);
+  assert.equal(db.listApplications('321', 'applied').length, 2);
+  assert.deepEqual(db.getApplicationCountsByStatus('321'), { interview: 1, applied: 2 });
+  assert.equal(db.getUserStats('321').applicationsCount, 3);
+
+  // Formatting & alias checks
+  assert.equal(normalizeApplicationStatus('wawancara'), 'interview');
+  assert.equal(normalizeApplicationStatus('ditolak'), 'rejected');
+  assert.equal(normalizeApplicationStatus('unknown'), null);
+  assert.match(formatApplicationDetail(updatedNote), /Final round Jumat/);
+  assert.match(
+    formatApplicationList(db.listApplications('321'), null, db.getApplicationCountsByStatus('321')),
+    /Senior QA Engineer/
+  );
+
+  // Delete application
+  assert.equal(db.removeApplication('321', manual1.application.id), true);
+  assert.equal(db.removeApplication('321', manual1.application.id), false);
+  assert.equal(db.listApplications('321').length, 2);
+
+  db.close();
+});
+
+test('monitor checkUserJobs: passes jobKey to notify callback', async () => {
+  const db = new BotDatabase(':memory:', 70);
+  db.saveUserCv('444', { text: 'Backend Node.js Engineer CV with enough text.', filename: 'cv.pdf' });
+  db.addJobSource('444', 'https://jobs.example.com/feed.rss');
+
+  let receivedJobKey = null;
+  await checkUserJobs('444', {
+    db,
+    matcher: {
+      evaluateMatch: async () => ({
+        score: 85,
+        isMatch: true,
+        summary: 'Match',
+        matchingPoints: [],
+        missingSkills: [],
+      }),
+    },
+    scraper: async () => ({
+      sourceType: 'rss',
+      finalUrl: 'https://jobs.example.com/feed.rss',
+      jobs: [{ title: 'Node Dev', company: 'Co', url: 'https://jobs.example.com/99', description: 'Node.js '.repeat(40) }],
+    }),
+    notify: async (_chatId, _job, _eval, _source, jobKey) => {
+      receivedJobKey = jobKey;
+    },
+  });
+
+  assert.match(receivedJobKey, /^[a-f0-9]{32}$/);
+  assert.ok(db.getSeenJobByKey('444', receivedJobKey));
   db.close();
 });

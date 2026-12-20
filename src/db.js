@@ -55,6 +55,23 @@ export class BotDatabase {
         FOREIGN KEY (chat_id) REFERENCES users(chat_id) ON DELETE CASCADE,
         FOREIGN KEY (source_id) REFERENCES job_sources(id) ON DELETE CASCADE
       );
+
+      CREATE TABLE IF NOT EXISTS applications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL,
+        job_key TEXT,
+        title TEXT NOT NULL,
+        company TEXT DEFAULT '',
+        location TEXT DEFAULT '',
+        url TEXT DEFAULT '',
+        match_score INTEGER,
+        status TEXT NOT NULL DEFAULT 'applied',
+        notes TEXT DEFAULT '',
+        applied_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(chat_id, job_key),
+        FOREIGN KEY (chat_id) REFERENCES users(chat_id) ON DELETE CASCADE
+      );
     `);
   }
 
@@ -175,6 +192,12 @@ export class BotDatabase {
     return Boolean(row);
   }
 
+  getSeenJobByKey(chatId, jobKey) {
+    return this.db
+      .prepare(`SELECT * FROM seen_jobs WHERE chat_id = ? AND job_key = ?`)
+      .get(String(chatId), jobKey);
+  }
+
   markJobSeen(chatId, { sourceId, jobKey, title, company, url, matchScore, notified }) {
     const now = new Date().toISOString();
     this.db
@@ -207,7 +230,137 @@ export class BotDatabase {
     const matchedCount = this.db
       .prepare(`SELECT COUNT(*) AS count FROM seen_jobs WHERE chat_id = ? AND notified = 1`)
       .get(id).count;
-    return { sourcesCount, seenCount, matchedCount };
+    const applicationsCount = this.db
+      .prepare(`SELECT COUNT(*) AS count FROM applications WHERE chat_id = ?`)
+      .get(id).count;
+    return { sourcesCount, seenCount, matchedCount, applicationsCount };
+  }
+
+  createApplication(
+    chatId,
+    { jobKey = null, title, company = '', location = '', url = '', matchScore = null, status = 'applied', notes = '' }
+  ) {
+    this.ensureUser(chatId);
+    const id = String(chatId);
+    const now = new Date().toISOString();
+    if (jobKey) {
+      const existing = this.db
+        .prepare(`SELECT * FROM applications WHERE chat_id = ? AND job_key = ?`)
+        .get(id, jobKey);
+      if (existing) {
+        return { created: false, application: existing };
+      }
+    }
+
+    const result = this.db
+      .prepare(
+        `INSERT INTO applications
+         (chat_id, job_key, title, company, location, url, match_score, status, notes, applied_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        jobKey,
+        String(title || '').trim(),
+        String(company || '').trim(),
+        String(location || '').trim(),
+        String(url || '').trim(),
+        matchScore ?? null,
+        String(status || 'applied').trim().toLowerCase(),
+        String(notes || '').trim(),
+        now,
+        now
+      );
+    return {
+      created: true,
+      application: this.getApplicationById(id, result.lastInsertRowid),
+    };
+  }
+
+  getApplicationById(chatId, appId) {
+    return this.db
+      .prepare(`SELECT * FROM applications WHERE chat_id = ? AND id = ?`)
+      .get(String(chatId), Number(appId));
+  }
+
+  listApplications(chatId, statusFilter = null, limit = 30) {
+    const id = String(chatId);
+    if (statusFilter) {
+      return this.db
+        .prepare(
+          `SELECT * FROM applications
+           WHERE chat_id = ? AND status = ?
+           ORDER BY updated_at DESC, id DESC
+           LIMIT ?`
+        )
+        .all(id, String(statusFilter).toLowerCase(), Number(limit));
+    }
+    return this.db
+      .prepare(
+        `SELECT * FROM applications
+         WHERE chat_id = ?
+         ORDER BY updated_at DESC, id DESC
+         LIMIT ?`
+      )
+      .all(id, Number(limit));
+  }
+
+  getApplicationCountsByStatus(chatId) {
+    const rows = this.db
+      .prepare(
+        `SELECT status, COUNT(*) AS count
+         FROM applications
+         WHERE chat_id = ?
+         GROUP BY status`
+      )
+      .all(String(chatId));
+    const counts = {};
+    for (const row of rows) {
+      counts[row.status] = row.count;
+    }
+    return counts;
+  }
+
+  updateApplicationStatus(chatId, appId, status, notes = undefined) {
+    const id = String(chatId);
+    const aid = Number(appId);
+    const existing = this.getApplicationById(id, aid);
+    if (!existing) return null;
+
+    const now = new Date().toISOString();
+    const nextNotes = notes === undefined ? existing.notes : String(notes).trim();
+    this.db
+      .prepare(
+        `UPDATE applications
+         SET status = ?, notes = ?, updated_at = ?
+         WHERE chat_id = ? AND id = ?`
+      )
+      .run(String(status).toLowerCase(), nextNotes, now, id, aid);
+    return this.getApplicationById(id, aid);
+  }
+
+  updateApplicationNotes(chatId, appId, notes) {
+    const id = String(chatId);
+    const aid = Number(appId);
+    const existing = this.getApplicationById(id, aid);
+    if (!existing) return null;
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE applications
+         SET notes = ?, updated_at = ?
+         WHERE chat_id = ? AND id = ?`
+      )
+      .run(String(notes || '').trim(), now, id, aid);
+    return this.getApplicationById(id, aid);
+  }
+
+  removeApplication(chatId, appId) {
+    const result = this.db
+      .prepare(`DELETE FROM applications WHERE chat_id = ? AND id = ?`)
+      .run(String(chatId), Number(appId));
+    return result.changes > 0;
   }
 
   resetSeenJobs(chatId) {

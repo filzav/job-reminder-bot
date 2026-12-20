@@ -5,6 +5,140 @@ import { checkUserJobs } from './monitor.js';
 const MAX_CV_BYTES = 10 * 1024 * 1024;
 const MAX_TELEGRAM_MSG_LEN = 4000;
 
+export const APPLICATION_STATUSES = {
+  applied: { label: 'Applied', emoji: '📨' },
+  screening: { label: 'Screening', emoji: '📞' },
+  test: { label: 'Test', emoji: '🧪' },
+  interview: { label: 'Interview', emoji: '🗣️' },
+  offer: { label: 'Offer', emoji: '🎉' },
+  rejected: { label: 'Rejected', emoji: '❌' },
+  withdrawn: { label: 'Withdrawn', emoji: '🚫' },
+};
+
+const STATUS_ALIASES = {
+  applied: 'applied',
+  apply: 'applied',
+  melamar: 'applied',
+  screening: 'screening',
+  hr: 'screening',
+  review: 'screening',
+  test: 'test',
+  assessment: 'test',
+  technical: 'test',
+  takehome: 'test',
+  interview: 'interview',
+  intv: 'interview',
+  wawancara: 'interview',
+  offer: 'offer',
+  offering: 'offer',
+  accepted: 'offer',
+  rejected: 'rejected',
+  reject: 'rejected',
+  ditolak: 'rejected',
+  failed: 'rejected',
+  withdrawn: 'withdrawn',
+  withdraw: 'withdrawn',
+  batal: 'withdrawn',
+  mundur: 'withdrawn',
+  cancel: 'withdrawn',
+};
+
+export function normalizeApplicationStatus(input) {
+  const key = String(input || '').trim().toLowerCase();
+  return STATUS_ALIASES[key] || null;
+}
+
+function formatShortDate(iso) {
+  if (!iso) return '-';
+  return String(iso).slice(0, 10);
+}
+
+export function formatApplicationDetail(app) {
+  const meta = APPLICATION_STATUSES[app.status] || { label: app.status, emoji: '📌' };
+  const lines = [
+    `📌 <b>Lamaran #${app.id}</b>`,
+    '',
+    `💼 <b>Posisi:</b> ${escapeHtml(truncate(app.title, 200))}`,
+  ];
+  if (app.company) lines.push(`🏢 <b>Perusahaan:</b> ${escapeHtml(truncate(app.company, 120))}`);
+  if (app.location) lines.push(`📍 <b>Lokasi:</b> ${escapeHtml(truncate(app.location, 120))}`);
+  if (app.match_score !== null && app.match_score !== undefined) {
+    lines.push(`🎯 <b>Skor Cocok:</b> ${app.match_score}/100`);
+  }
+  lines.push(
+    `📊 <b>Status:</b> ${meta.emoji} ${escapeHtml(meta.label)}`,
+    `📅 <b>Tanggal Apply:</b> ${escapeHtml(formatShortDate(app.applied_at))}`,
+    `🕒 <b>Terakhir Update:</b> ${escapeHtml(formatShortDate(app.updated_at))}`
+  );
+  if (app.notes) {
+    lines.push('', `📝 <b>Catatan:</b>\n${escapeHtml(truncate(app.notes, 1000))}`);
+  }
+  lines.push(
+    '',
+    `<i>Tip: tambah catatan dengan <code>/appnote ${app.id} catatanmu</code></i>`
+  );
+  return lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN);
+}
+
+function buildApplicationKeyboard(app) {
+  const rows = [];
+  if (isValidHttpUrl(app.url)) {
+    rows.push([Markup.button.url('🔗 Buka Lowongan', app.url)]);
+  }
+  const statusKeys = Object.keys(APPLICATION_STATUSES);
+  const makeStatusBtn = (key) => {
+    const meta = APPLICATION_STATUSES[key];
+    const prefix = app.status === key ? '• ' : '';
+    return Markup.button.callback(`${prefix}${meta.emoji} ${meta.label}`, `appst:${app.id}:${key}`);
+  };
+  for (let i = 0; i < statusKeys.length; i += 2) {
+    const pair = [makeStatusBtn(statusKeys[i])];
+    if (statusKeys[i + 1]) pair.push(makeStatusBtn(statusKeys[i + 1]));
+    rows.push(pair);
+  }
+  rows.push([Markup.button.callback('🗑️ Hapus Lamaran', `appdel:${app.id}`)]);
+  return Markup.inlineKeyboard(rows).reply_markup;
+}
+
+export function formatApplicationList(apps, statusFilter = null, counts = {}) {
+  const title = statusFilter
+    ? `📋 <b>Daftar Lamaran (${APPLICATION_STATUSES[statusFilter]?.emoji || ''} ${escapeHtml(APPLICATION_STATUSES[statusFilter]?.label || statusFilter)})</b>`
+    : '📋 <b>Daftar Lamaran Kamu</b>';
+
+  const summaryParts = Object.entries(APPLICATION_STATUSES)
+    .filter(([key]) => (counts[key] || 0) > 0)
+    .map(([key, meta]) => `${meta.emoji} ${meta.label}: <b>${counts[key]}</b>`);
+
+  const lines = [title];
+  if (summaryParts.length > 0) {
+    lines.push(summaryParts.join(' • '));
+  }
+  lines.push('');
+
+  if (apps.length === 0) {
+    lines.push(
+      statusFilter
+        ? 'Belum ada lamaran dengan status ini.'
+        : 'Belum ada lamaran tersimpan. Klik <b>✅ Tandai Applied</b> di notif lowongan, atau tambah manual lewat:\n<code>/apply Posisi | Perusahaan | https://url-opsional</code>'
+    );
+    return lines.join('\n');
+  }
+
+  for (const app of apps) {
+    const meta = APPLICATION_STATUSES[app.status] || { label: app.status, emoji: '📌' };
+    const companyText = app.company ? ` — ${escapeHtml(truncate(app.company, 60))}` : '';
+    lines.push(
+      `<b>[${app.id}]</b> ${meta.emoji} ${escapeHtml(truncate(app.title, 80))}${companyText}\n    └ <i>${escapeHtml(meta.label)}</i> • ${escapeHtml(formatShortDate(app.updated_at))}`
+    );
+  }
+
+  lines.push(
+    '',
+    'Ketuk tombol nomor di bawah atau ketik <code>/app &lt;id&gt;</code> untuk update status.'
+  );
+  return lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN);
+}
+
 export function escapeHtml(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
@@ -89,17 +223,22 @@ export function createTelegramBot({ token, db, matcher, config }) {
     }
   });
 
-  const notifyUser = async (chatId, job, evaluation, source) => {
+  const notifyUser = async (chatId, job, evaluation, source, jobKey = null) => {
     const message = formatMatchNotification(job, evaluation, source);
     const extra = {
       parse_mode: 'HTML',
       disable_web_page_preview: true,
     };
 
+    const buttons = [];
     if (isValidHttpUrl(job.url)) {
-      extra.reply_markup = Markup.inlineKeyboard([
-        [Markup.button.url('🔗 Buka Lowongan', job.url)],
-      ]).reply_markup;
+      buttons.push([Markup.button.url('🔗 Buka Lowongan', job.url)]);
+    }
+    if (jobKey && `apply:${jobKey}`.length <= 64) {
+      buttons.push([Markup.button.callback('✅ Tandai Applied', `apply:${jobKey}`)]);
+    }
+    if (buttons.length > 0) {
+      extra.reply_markup = Markup.inlineKeyboard(buttons).reply_markup;
     }
 
     await bot.telegram.sendMessage(chatId, message, extra);
@@ -145,6 +284,14 @@ export function createTelegramBot({ token, db, matcher, config }) {
         '<code>/threshold &lt;0-100&gt;</code> — Atur minimal skor kecocokan untuk notif (default 70)',
         '<code>/status</code> — Lihat status & statistik bot',
         '<code>/resetseen</code> — Reset riwayat lowongan yang sudah dicek (agar di-scan ulang)',
+        '',
+        '📌 <b>Tracking Lamaran Kerja</b>',
+        '<code>/apply &lt;posisi&gt; | &lt;perusahaan&gt; | &lt;url&gt;</code> — Catat lamaran manual (atau klik tombol ✅ di notif)',
+        '<code>/apps [status]</code> — Lihat semua lamaran (opsional filter status)',
+        '<code>/app &lt;id&gt;</code> — Detail & tombol update status lamaran',
+        '<code>/appstatus &lt;id&gt; &lt;status&gt; [catatan]</code> — Update status lamaran lewat teks',
+        '<code>/appnote &lt;id&gt; &lt;catatan&gt;</code> — Tambah/ubah catatan lamaran',
+        '<code>/delapp &lt;id&gt;</code> — Hapus catatan lamaran',
       ].join('\n'),
       { parse_mode: 'HTML' }
     );
@@ -401,9 +548,268 @@ export function createTelegramBot({ token, db, matcher, config }) {
         `⏱️ <b>Jadwal Auto-Check:</b> Setiap ${config.checkIntervalMinutes} menit`,
         `🔎 <b>Total Lowongan Dicek:</b> ${stats.seenCount}`,
         `🔥 <b>Total Lowongan Cocok:</b> ${stats.matchedCount}`,
+        `📨 <b>Total Lamaran Dicatat:</b> ${stats.applicationsCount ?? 0}`,
       ].join('\n'),
       { parse_mode: 'HTML' }
     );
+  });
+
+  // --- Job Application Tracker ---
+  bot.command('apply', async (ctx) => {
+    const raw = ctx.message.text.replace(/^\/apply(@\w+)?\s*/i, '').trim();
+    if (!raw) {
+      return ctx.reply(
+        [
+          'Format tambah lamaran manual:',
+          '<code>/apply Posisi | Perusahaan | https://url-opsional</code>',
+          '',
+          'Contoh:',
+          '<code>/apply Senior QA Engineer | Acme Corp | https://acme.com/jobs/1</code>',
+          '<i>(Atau cukup klik tombol <b>✅ Tandai Applied</b> langsung di notifikasi lowongan.)</i>',
+        ].join('\n'),
+        { parse_mode: 'HTML', disable_web_page_preview: true }
+      );
+    }
+
+    const parts = raw.split('|').map((p) => p.trim());
+    const title = parts[0] || '';
+    const company = parts[1] || '';
+    const url = parts[2] || '';
+    if (!title) {
+      return ctx.reply('❌ Judul posisi wajib diisi.');
+    }
+    if (url && !isValidHttpUrl(url)) {
+      return ctx.reply('❌ URL tidak valid. Pastikan diawali <code>https://</code> atau kosongkan saja.', {
+        parse_mode: 'HTML',
+      });
+    }
+
+    const { application } = db.createApplication(ctx.chat.id, { title, company, url });
+    await ctx.reply(formatApplicationDetail(application), {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: buildApplicationKeyboard(application),
+    });
+  });
+
+  bot.command('apps', async (ctx) => {
+    const arg = ctx.message.text.replace(/^\/apps(@\w+)?\s*/i, '').trim();
+    let statusFilter = null;
+    if (arg) {
+      statusFilter = normalizeApplicationStatus(arg);
+      if (!statusFilter) {
+        const list = Object.keys(APPLICATION_STATUSES).join(', ');
+        return ctx.reply(
+          `❌ Status "<code>${escapeHtml(arg)}</code>" tidak dikenal.\nStatus yang tersedia: <code>${list}</code>`,
+          { parse_mode: 'HTML' }
+        );
+      }
+    }
+
+    const apps = db.listApplications(ctx.chat.id, statusFilter, 20);
+    const counts = db.getApplicationCountsByStatus(ctx.chat.id);
+    const text = formatApplicationList(apps, statusFilter, counts);
+
+    const extra = { parse_mode: 'HTML', disable_web_page_preview: true };
+    if (apps.length > 0) {
+      const quickRows = [];
+      const topApps = apps.slice(0, 10);
+      for (let i = 0; i < topApps.length; i += 5) {
+        quickRows.push(
+          topApps.slice(i, i + 5).map((a) => Markup.button.callback(`#${a.id}`, `appview:${a.id}`))
+        );
+      }
+      extra.reply_markup = Markup.inlineKeyboard(quickRows).reply_markup;
+    }
+
+    await ctx.reply(text, extra);
+  });
+
+  bot.command('app', async (ctx) => {
+    const arg = ctx.message.text.replace(/^\/app(@\w+)?\s*/i, '').trim();
+    if (!/^\d+$/.test(arg)) {
+      return ctx.reply('Format: <code>/app &lt;id&gt;</code> (lihat ID di /apps).', {
+        parse_mode: 'HTML',
+      });
+    }
+    const app = db.getApplicationById(ctx.chat.id, Number.parseInt(arg, 10));
+    if (!app) {
+      return ctx.reply(`❌ Lamaran ID <code>${arg}</code> tidak ditemukan.`, { parse_mode: 'HTML' });
+    }
+    await ctx.reply(formatApplicationDetail(app), {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: buildApplicationKeyboard(app),
+    });
+  });
+
+  bot.command('appstatus', async (ctx) => {
+    const raw = ctx.message.text.replace(/^\/appstatus(@\w+)?\s*/i, '').trim();
+    const match = raw.match(/^(\d+)\s+(\S+)(?:\s+([\s\S]+))?$/);
+    if (!match) {
+      const list = Object.keys(APPLICATION_STATUSES).join(', ');
+      return ctx.reply(
+        `Format: <code>/appstatus &lt;id&gt; &lt;status&gt; [catatan]</code>\nStatus: <code>${list}</code>\nContoh: <code>/appstatus 1 interview Jadwal Selasa jam 14:00</code>`,
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    const appId = Number.parseInt(match[1], 10);
+    const status = normalizeApplicationStatus(match[2]);
+    const notes = match[3] !== undefined ? match[3].trim() : undefined;
+    if (!status) {
+      const list = Object.keys(APPLICATION_STATUSES).join(', ');
+      return ctx.reply(
+        `❌ Status "<code>${escapeHtml(match[2])}</code>" tidak dikenal.\nStatus yang tersedia: <code>${list}</code>`,
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    const updated = db.updateApplicationStatus(ctx.chat.id, appId, status, notes);
+    if (!updated) {
+      return ctx.reply(`❌ Lamaran ID <code>${appId}</code> tidak ditemukan.`, { parse_mode: 'HTML' });
+    }
+    await ctx.reply(formatApplicationDetail(updated), {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: buildApplicationKeyboard(updated),
+    });
+  });
+
+  bot.command('appnote', async (ctx) => {
+    const raw = ctx.message.text.replace(/^\/appnote(@\w+)?\s*/i, '').trim();
+    const match = raw.match(/^(\d+)\s+([\s\S]+)$/);
+    if (!match) {
+      return ctx.reply(
+        'Format: <code>/appnote &lt;id&gt; &lt;catatan&gt;</code>\nContoh: <code>/appnote 1 User interview bareng CTO Jumat</code>',
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    const appId = Number.parseInt(match[1], 10);
+    const updated = db.updateApplicationNotes(ctx.chat.id, appId, match[2]);
+    if (!updated) {
+      return ctx.reply(`❌ Lamaran ID <code>${appId}</code> tidak ditemukan.`, { parse_mode: 'HTML' });
+    }
+    await ctx.reply(formatApplicationDetail(updated), {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: buildApplicationKeyboard(updated),
+    });
+  });
+
+  bot.command('delapp', async (ctx) => {
+    const arg = ctx.message.text.replace(/^\/delapp(@\w+)?\s*/i, '').trim();
+    if (!/^\d+$/.test(arg)) {
+      return ctx.reply('Format: <code>/delapp &lt;id&gt;</code> (lihat ID di /apps).', {
+        parse_mode: 'HTML',
+      });
+    }
+    const id = Number.parseInt(arg, 10);
+    const removed = db.removeApplication(ctx.chat.id, id);
+    if (!removed) {
+      return ctx.reply(`❌ Lamaran ID <code>${id}</code> tidak ditemukan.`, { parse_mode: 'HTML' });
+    }
+    await ctx.reply(`🗑️ Lamaran ID <code>${id}</code> berhasil dihapus.`, { parse_mode: 'HTML' });
+  });
+
+  // Inline button: mark notified job as applied
+  bot.action(/^apply:([a-f0-9]{16,40})$/, async (ctx) => {
+    const jobKey = ctx.match[1];
+    const seen = db.getSeenJobByKey(ctx.chat.id, jobKey);
+    if (!seen) {
+      return ctx.answerCbQuery(
+        'Data lowongan lama tidak ditemukan. Simpan manual pakai /apply Posisi | Perusahaan',
+        { show_alert: true }
+      );
+    }
+
+    const { created, application } = db.createApplication(ctx.chat.id, {
+      jobKey,
+      title: seen.title,
+      company: seen.company,
+      url: seen.url,
+      matchScore: seen.match_score,
+    });
+
+    await ctx.answerCbQuery(
+      created
+        ? `✅ Disimpan ke daftar lamaran (#${application.id})!`
+        : `ℹ️ Sudah pernah ditandai Applied (#${application.id}).`
+    );
+
+    const buttons = [];
+    if (isValidHttpUrl(seen.url)) {
+      buttons.push([Markup.button.url('🔗 Buka Lowongan', seen.url)]);
+    }
+    buttons.push([
+      Markup.button.callback(`📌 Kelola Lamaran (#${application.id})`, `appview:${application.id}`),
+    ]);
+    try {
+      await ctx.editMessageReplyMarkup(Markup.inlineKeyboard(buttons).reply_markup);
+    } catch (err) {
+      console.error('[Bot] Gagal update tombol applied:', err.message);
+    }
+  });
+
+  // Inline button: open application detail card
+  bot.action(/^appview:(\d+)$/, async (ctx) => {
+    const appId = Number.parseInt(ctx.match[1], 10);
+    const app = db.getApplicationById(ctx.chat.id, appId);
+    if (!app) {
+      return ctx.answerCbQuery('Lamaran tidak ditemukan atau sudah dihapus.', { show_alert: true });
+    }
+    await ctx.answerCbQuery();
+    await ctx.reply(formatApplicationDetail(app), {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      reply_markup: buildApplicationKeyboard(app),
+    });
+  });
+
+  // Inline button: update application status
+  bot.action(/^appst:(\d+):([a-z]+)$/, async (ctx) => {
+    const appId = Number.parseInt(ctx.match[1], 10);
+    const status = normalizeApplicationStatus(ctx.match[2]);
+    if (!status) {
+      return ctx.answerCbQuery('Status tidak valid.', { show_alert: true });
+    }
+
+    const updated = db.updateApplicationStatus(ctx.chat.id, appId, status);
+    if (!updated) {
+      return ctx.answerCbQuery('Lamaran tidak ditemukan atau sudah dihapus.', { show_alert: true });
+    }
+    const meta = APPLICATION_STATUSES[status];
+    await ctx.answerCbQuery(`Status diubah ke ${meta.emoji} ${meta.label}`);
+    try {
+      await ctx.editMessageText(formatApplicationDetail(updated), {
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        reply_markup: buildApplicationKeyboard(updated),
+      });
+    } catch (err) {
+      // Ignore "message is not modified" if user taps the already-active status
+      if (!String(err.message).includes('not modified')) {
+        console.error('[Bot] Gagal update kartu lamaran:', err.message);
+      }
+    }
+  });
+
+  // Inline button: delete application
+  bot.action(/^appdel:(\d+)$/, async (ctx) => {
+    const appId = Number.parseInt(ctx.match[1], 10);
+    const removed = db.removeApplication(ctx.chat.id, appId);
+    if (!removed) {
+      return ctx.answerCbQuery('Lamaran sudah dihapus sebelumnya.', { show_alert: true });
+    }
+    await ctx.answerCbQuery(`Lamaran #${appId} dihapus.`);
+    try {
+      await ctx.editMessageText(`🗑️ Lamaran ID <code>${appId}</code> berhasil dihapus.`, {
+        parse_mode: 'HTML',
+      });
+    } catch (err) {
+      console.error('[Bot] Gagal edit pesan hapus lamaran:', err.message);
+    }
   });
 
   bot.command('resetseen', async (ctx) => {

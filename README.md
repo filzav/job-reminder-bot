@@ -61,6 +61,12 @@ npm test
 | `/threshold <0-100>` | Set the minimum match score for notifications (default `70`) |
 | `/status` | View bot status and statistics |
 | `/resetseen` | Clear seen job history so all jobs are re-evaluated on the next check |
+| `/apply <title> \| <company> \| <url>` | Track a job application manually (or tap **Mark Applied** on any match notification) |
+| `/apps [status]` | List saved applications (optionally filter by status) |
+| `/app <id>` | View application details and update status via inline buttons |
+| `/appstatus <id> <status> [notes]` | Update application status (`applied`, `screening`, `test`, `interview`, `offer`, `rejected`, `withdrawn`) |
+| `/appnote <id> <notes>` | Add or update notes on an application |
+| `/delapp <id>` | Delete a tracked application |
 
 ## 💡 Supported URL Types
 - **RSS / Atom Feeds**: e.g. `https://weworkremotely.com/remote-jobs.rss`

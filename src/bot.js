@@ -48,6 +48,104 @@ export function normalizeApplicationStatus(input) {
   return STATUS_ALIASES[key] || null;
 }
 
+export const EDITABLE_FIELDS = {
+  title: { label: 'Posisi', optional: false },
+  company: { label: 'Perusahaan', optional: true },
+  location: { label: 'Lokasi', optional: true },
+  url: { label: 'URL', optional: true },
+  notes: { label: 'Catatan', optional: true },
+  matchScore: { label: 'Skor', optional: true },
+  status: { label: 'Status', optional: false },
+};
+
+const EDIT_FIELD_ALIASES = {
+  title: 'title',
+  judul: 'title',
+  posisi: 'title',
+  role: 'title',
+  name: 'title',
+  nama: 'title',
+  rename: 'title',
+  company: 'company',
+  perusahaan: 'company',
+  pt: 'company',
+  location: 'location',
+  lokasi: 'location',
+  loc: 'location',
+  url: 'url',
+  link: 'url',
+  notes: 'notes',
+  note: 'notes',
+  catatan: 'notes',
+  score: 'matchScore',
+  skor: 'matchScore',
+  matchscore: 'matchScore',
+  status: 'status',
+};
+
+export function normalizeApplicationEditField(input) {
+  const key = String(input || '').trim().toLowerCase();
+  return EDIT_FIELD_ALIASES[key] || null;
+}
+
+function isClearToken(value) {
+  return ['-', 'clear', 'hapus', 'kosong', 'none'].includes(String(value || '').trim().toLowerCase());
+}
+
+function applyApplicationFieldEdit(db, chatId, appId, field, rawValue) {
+  const trimmed = String(rawValue || '').trim();
+  const clear = isClearToken(trimmed);
+  const updates = {};
+
+  if (field === 'title') {
+    if (!trimmed || clear) {
+      return { error: 'Judul posisi tidak boleh kosong.' };
+    }
+    updates.title = trimmed;
+  } else if (field === 'company') {
+    updates.company = clear ? '' : trimmed;
+  } else if (field === 'location') {
+    updates.location = clear ? '' : trimmed;
+  } else if (field === 'url') {
+    if (clear) {
+      updates.url = '';
+    } else {
+      if (!isValidHttpUrl(trimmed)) {
+        return { error: 'URL tidak valid. Pastikan diawali https:// (atau kirim "-" untuk hapus URL).' };
+      }
+      updates.url = trimmed;
+    }
+  } else if (field === 'notes') {
+    updates.notes = clear ? '' : trimmed;
+  } else if (field === 'matchScore') {
+    if (clear) {
+      updates.matchScore = null;
+    } else {
+      const num = Number(trimmed);
+      if (Number.isNaN(num) || num < 0 || num > 100) {
+        return { error: 'Skor harus berupa angka 0–100 (atau kirim "-" untuk hapus skor).' };
+      }
+      updates.matchScore = Math.round(num);
+    }
+  } else if (field === 'status') {
+    const normalized = normalizeApplicationStatus(trimmed);
+    if (!normalized) {
+      return {
+        error: `Status "${trimmed}" tidak dikenal. Pilihan: ${Object.keys(APPLICATION_STATUSES).join(', ')}.`,
+      };
+    }
+    updates.status = normalized;
+  } else {
+    return { error: 'Field tidak dikenal.' };
+  }
+
+  const updated = db.updateApplication(chatId, appId, updates);
+  if (!updated) {
+    return { error: `Lamaran ID ${appId} tidak ditemukan.` };
+  }
+  return { application: updated };
+}
+
 function formatShortDate(iso) {
   if (!iso) return '-';
   return String(iso).slice(0, 10);
@@ -96,8 +194,29 @@ function buildApplicationKeyboard(app) {
     if (statusKeys[i + 1]) pair.push(makeStatusBtn(statusKeys[i + 1]));
     rows.push(pair);
   }
-  rows.push([Markup.button.callback('🗑️ Hapus Lamaran', `appdel:${app.id}`)]);
+  rows.push([
+    Markup.button.callback('✏️ Edit Data', `appedit:${app.id}`),
+    Markup.button.callback('🗑️ Hapus', `appdel:${app.id}`),
+  ]);
   return Markup.inlineKeyboard(rows).reply_markup;
+}
+
+function buildEditFieldKeyboard(appId) {
+  return Markup.inlineKeyboard([
+    [
+      Markup.button.callback('💼 Posisi', `apppick:${appId}:title`),
+      Markup.button.callback('🏢 Perusahaan', `apppick:${appId}:company`),
+    ],
+    [
+      Markup.button.callback('📍 Lokasi', `apppick:${appId}:location`),
+      Markup.button.callback('🔗 URL', `apppick:${appId}:url`),
+    ],
+    [
+      Markup.button.callback('📝 Catatan', `apppick:${appId}:notes`),
+      Markup.button.callback('🎯 Skor', `apppick:${appId}:matchScore`),
+    ],
+    [Markup.button.callback('⬅️ Kembali', `appback:${appId}`)],
+  ]).reply_markup;
 }
 
 export function formatApplicationList(apps, statusFilter = null, counts = {}) {
@@ -211,6 +330,7 @@ async function safeEditMessage(ctx, chatId, messageId, text, extra = {}) {
 
 export function createTelegramBot({ token, db, matcher, config }) {
   const bot = new Telegraf(token);
+  const pendingEdits = new Map();
 
   bot.catch(async (err, ctx) => {
     console.error(`[Bot] Unhandled error pada update ${ctx?.updateType || 'unknown'}:`, err);
@@ -290,6 +410,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
         '<code>/apps [status]</code> — Lihat semua lamaran (opsional filter status)',
         '<code>/app &lt;id&gt;</code> — Detail & tombol update status lamaran',
         '<code>/appstatus &lt;id&gt; &lt;status&gt; [catatan]</code> — Update status lamaran lewat teks',
+        '<code>/editapp &lt;id&gt; &lt;field&gt; &lt;nilai&gt;</code> — Edit posisi, perusahaan, lokasi, url, catatan, skor, atau status',
         '<code>/appnote &lt;id&gt; &lt;catatan&gt;</code> — Tambah/ubah catatan lamaran',
         '<code>/delapp &lt;id&gt;</code> — Hapus catatan lamaran',
       ].join('\n'),
@@ -701,6 +822,66 @@ export function createTelegramBot({ token, db, matcher, config }) {
     });
   });
 
+  bot.command('editapp', async (ctx) => {
+    const raw = ctx.message.text.replace(/^\/editapp(@\w+)?\s*/i, '').trim();
+    const match = raw.match(/^(\d+)\s+(\S+)\s+([\s\S]+)$/);
+    if (!match) {
+      return ctx.reply(
+        [
+          'Format edit lamaran:',
+          '<code>/editapp &lt;id&gt; &lt;field&gt; &lt;nilai baru&gt;</code>',
+          '',
+          'Field yang bisa diedit:',
+          '• <code>title</code> / <code>posisi</code> / <code>rename</code>',
+          '• <code>company</code> / <code>perusahaan</code>',
+          '• <code>location</code> / <code>lokasi</code>',
+          '• <code>url</code> / <code>link</code>',
+          '• <code>notes</code> / <code>catatan</code>',
+          '• <code>score</code> / <code>skor</code> (0–100)',
+          '• <code>status</code>',
+          '',
+          'Contoh:',
+          '<code>/editapp 1 title Senior QA Engineer</code>',
+          '<code>/editapp 1 lokasi Jakarta (Hybrid)</code>',
+          '<code>/editapp 1 catatan -</code> <i>(kirim <code>-</code> untuk mengosongkan field opsional)</i>',
+        ].join('\n'),
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    const appId = Number.parseInt(match[1], 10);
+    const field = normalizeApplicationEditField(match[2]);
+    if (!field) {
+      return ctx.reply(
+        `❌ Field "<code>${escapeHtml(match[2])}</code>" tidak dikenal.\nPilihan: <code>title, company, location, url, notes, score, status</code>`,
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    const { error, application } = applyApplicationFieldEdit(db, ctx.chat.id, appId, field, match[3]);
+    if (error) {
+      return ctx.reply(`❌ ${escapeHtml(error)}`, { parse_mode: 'HTML' });
+    }
+
+    pendingEdits.delete(String(ctx.chat.id));
+    await ctx.reply(
+      `✅ <b>${EDITABLE_FIELDS[field].label} lamaran #${application.id} diperbarui!</b>\n\n${formatApplicationDetail(application)}`,
+      {
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        reply_markup: buildApplicationKeyboard(application),
+      }
+    );
+  });
+
+  bot.command('cancel', async (ctx) => {
+    const key = String(ctx.chat.id);
+    if (pendingEdits.delete(key)) {
+      return ctx.reply('❌ Edit lamaran dibatalkan.');
+    }
+    return ctx.reply('ℹ️ Tidak ada proses edit yang sedang berjalan.');
+  });
+
   bot.command('delapp', async (ctx) => {
     const arg = ctx.message.text.replace(/^\/delapp(@\w+)?\s*/i, '').trim();
     if (!/^\d+$/.test(arg)) {
@@ -798,6 +979,70 @@ export function createTelegramBot({ token, db, matcher, config }) {
     }
   });
 
+  // Inline button: open edit field picker
+  bot.action(/^appedit:(\d+)$/, async (ctx) => {
+    const appId = Number.parseInt(ctx.match[1], 10);
+    const app = db.getApplicationById(ctx.chat.id, appId);
+    if (!app) {
+      return ctx.answerCbQuery('Lamaran tidak ditemukan atau sudah dihapus.', { show_alert: true });
+    }
+    await ctx.answerCbQuery();
+    try {
+      await ctx.editMessageText(
+        `✏️ <b>Pilih data yang mau diedit untuk Lamaran #${app.id}:</b>\n\n${formatApplicationDetail(app)}`,
+        {
+          parse_mode: 'HTML',
+          disable_web_page_preview: true,
+          reply_markup: buildEditFieldKeyboard(app.id),
+        }
+      );
+    } catch (err) {
+      if (!String(err.message).includes('not modified')) {
+        console.error('[Bot] Gagal membuka menu edit:', err.message);
+      }
+    }
+  });
+
+  // Inline button: return from edit menu back to detail card
+  bot.action(/^appback:(\d+)$/, async (ctx) => {
+    const appId = Number.parseInt(ctx.match[1], 10);
+    const app = db.getApplicationById(ctx.chat.id, appId);
+    if (!app) {
+      return ctx.answerCbQuery('Lamaran tidak ditemukan atau sudah dihapus.', { show_alert: true });
+    }
+    pendingEdits.delete(String(ctx.chat.id));
+    await ctx.answerCbQuery();
+    try {
+      await ctx.editMessageText(formatApplicationDetail(app), {
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        reply_markup: buildApplicationKeyboard(app),
+      });
+    } catch (err) {
+      if (!String(err.message).includes('not modified')) {
+        console.error('[Bot] Gagal kembali ke kartu lamaran:', err.message);
+      }
+    }
+  });
+
+  // Inline button: pick field to edit interactively
+  bot.action(/^apppick:(\d+):(title|company|location|url|notes|matchScore)$/, async (ctx) => {
+    const appId = Number.parseInt(ctx.match[1], 10);
+    const field = ctx.match[2];
+    const app = db.getApplicationById(ctx.chat.id, appId);
+    if (!app) {
+      return ctx.answerCbQuery('Lamaran tidak ditemukan atau sudah dihapus.', { show_alert: true });
+    }
+    const meta = EDITABLE_FIELDS[field];
+    pendingEdits.set(String(ctx.chat.id), { appId, field });
+    await ctx.answerCbQuery(`Kirim nilai baru untuk ${meta.label}`);
+    const clearTip = meta.optional ? '\n<i>(Kirim <code>-</code> untuk mengosongkan.)</i>' : '';
+    await ctx.reply(
+      `✏️ Kirim nilai baru untuk <b>${escapeHtml(meta.label)}</b> lamaran <b>#${app.id}</b> (${escapeHtml(truncate(app.title, 80))}).${clearTip}\nKetik /cancel untuk batal.`,
+      { parse_mode: 'HTML' }
+    );
+  });
+
   // Inline button: delete application
   bot.action(/^appdel:(\d+)$/, async (ctx) => {
     const appId = Number.parseInt(ctx.match[1], 10);
@@ -805,6 +1050,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
     if (!removed) {
       return ctx.answerCbQuery('Lamaran sudah dihapus sebelumnya.', { show_alert: true });
     }
+    pendingEdits.delete(String(ctx.chat.id));
     await ctx.answerCbQuery(`Lamaran #${appId} dihapus.`);
     try {
       await ctx.editMessageText(`🗑️ Lamaran ID <code>${appId}</code> berhasil dihapus.`, {
@@ -813,6 +1059,43 @@ export function createTelegramBot({ token, db, matcher, config }) {
     } catch (err) {
       console.error('[Bot] Gagal edit pesan hapus lamaran:', err.message);
     }
+  });
+
+  // Capture text reply for interactive application editing
+  bot.on('text', async (ctx, next) => {
+    const text = ctx.message?.text || '';
+    if (text.startsWith('/')) {
+      return next();
+    }
+    const key = String(ctx.chat.id);
+    const pending = pendingEdits.get(key);
+    if (!pending) {
+      return next();
+    }
+
+    const { error, application } = applyApplicationFieldEdit(
+      db,
+      ctx.chat.id,
+      pending.appId,
+      pending.field,
+      text
+    );
+    if (error) {
+      return ctx.reply(`❌ ${escapeHtml(error)}\nCoba kirim lagi atau ketik /cancel untuk batal.`, {
+        parse_mode: 'HTML',
+      });
+    }
+
+    pendingEdits.delete(key);
+    const label = EDITABLE_FIELDS[pending.field]?.label || pending.field;
+    await ctx.reply(
+      `✅ <b>${escapeHtml(label)} lamaran #${application.id} diperbarui!</b>\n\n${formatApplicationDetail(application)}`,
+      {
+        parse_mode: 'HTML',
+        disable_web_page_preview: true,
+        reply_markup: buildApplicationKeyboard(application),
+      }
+    );
   });
 
   bot.command('resetseen', async (ctx) => {

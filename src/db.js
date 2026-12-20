@@ -391,19 +391,57 @@ export class BotDatabase {
   }
 
   updateApplicationNotes(chatId, appId, notes) {
+    return this.updateApplication(chatId, appId, { notes });
+  }
+
+  updateApplication(chatId, appId, updates = {}) {
     const id = String(chatId);
     const aid = Number(appId);
     const existing = this.getApplicationById(id, aid);
     if (!existing) return null;
 
+    const nextTitle =
+      updates.title !== undefined ? String(updates.title).trim() : existing.title;
+    if (!nextTitle) {
+      throw new Error('Judul posisi tidak boleh kosong.');
+    }
+
+    const nextCompany =
+      updates.company !== undefined ? String(updates.company).trim() : existing.company;
+    const nextLocation =
+      updates.location !== undefined ? String(updates.location).trim() : existing.location;
+    const nextUrl =
+      updates.url !== undefined
+        ? String(updates.url).trim().replace(/#.*$/, '')
+        : existing.url;
+    const nextNotes =
+      updates.notes !== undefined ? String(updates.notes).trim() : existing.notes;
+    const nextStatus =
+      updates.status !== undefined
+        ? String(updates.status).trim().toLowerCase()
+        : existing.status;
+    const nextScore =
+      updates.matchScore !== undefined ? updates.matchScore : existing.match_score;
+
     const now = new Date().toISOString();
     this.db
       .prepare(
         `UPDATE applications
-         SET notes = ?, updated_at = ?
+         SET title = ?, company = ?, location = ?, url = ?, match_score = ?, status = ?, notes = ?, updated_at = ?
          WHERE chat_id = ? AND id = ?`
       )
-      .run(String(notes || '').trim(), now, id, aid);
+      .run(
+        nextTitle,
+        nextCompany,
+        nextLocation,
+        nextUrl,
+        nextScore ?? null,
+        nextStatus,
+        nextNotes,
+        now,
+        id,
+        aid
+      );
     return this.getApplicationById(id, aid);
   }
 

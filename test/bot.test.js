@@ -8,6 +8,7 @@ import {
   formatApplicationDetail,
   formatApplicationList,
   formatMatchNotification,
+  normalizeApplicationEditField,
   normalizeApplicationStatus,
 } from '../src/bot.js';
 import {
@@ -529,6 +530,32 @@ test('BotDatabase applications: CRUD, idempotency on jobKey, filters, and surviv
   const updatedNote = db.updateApplicationNotes('321', first.application.id, 'Final round Jumat');
   assert.equal(updatedNote.notes, 'Final round Jumat');
   assert.equal(updatedNote.status, 'interview');
+
+  // Edit multiple fields including rename and clearing optional URL
+  const edited = db.updateApplication('321', first.application.id, {
+    title: 'Lead QA Engineer',
+    company: 'Acme Global',
+    location: 'Remote EU',
+    url: '',
+    matchScore: 95,
+  });
+  assert.equal(edited.title, 'Lead QA Engineer');
+  assert.equal(edited.company, 'Acme Global');
+  assert.equal(edited.location, 'Remote EU');
+  assert.equal(edited.url, '');
+  assert.equal(edited.match_score, 95);
+  assert.equal(edited.notes, 'Final round Jumat');
+  assert.throws(() => db.updateApplication('321', first.application.id, { title: '   ' }), /kosong/);
+  assert.equal(db.updateApplication('321', 99999, { title: 'Ghost' }), null);
+
+  assert.equal(normalizeApplicationEditField('rename'), 'title');
+  assert.equal(normalizeApplicationEditField('perusahaan'), 'company');
+  assert.equal(normalizeApplicationEditField('lokasi'), 'location');
+  assert.equal(normalizeApplicationEditField('link'), 'url');
+  assert.equal(normalizeApplicationEditField('catatan'), 'notes');
+  assert.equal(normalizeApplicationEditField('skor'), 'matchScore');
+  assert.equal(normalizeApplicationEditField('status'), 'status');
+  assert.equal(normalizeApplicationEditField('invalid'), null);
 
   assert.equal(db.listApplications('321', 'interview').length, 1);
   assert.equal(db.listApplications('321', 'applied').length, 2);

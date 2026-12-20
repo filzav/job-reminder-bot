@@ -63,8 +63,9 @@ npm test
 | `/resetseen` | Clear seen job history so all jobs are re-evaluated on the next check |
 | `/apply <title> \| <company> \| <url>` | Track a job application manually (or tap **Mark Applied** on any match notification) |
 | `/apps [status]` | List saved applications (optionally filter by status) |
-| `/app <id>` | View application details and update status via inline buttons |
+| `/app <id>` | View application details and update status/fields via inline buttons |
 | `/appstatus <id> <status> [notes]` | Update application status (`applied`, `screening`, `test`, `interview`, `offer`, `rejected`, `withdrawn`) |
+| `/editapp <id> <field> <value>` | Edit any field (`title`, `company`, `location`, `url`, `notes`, `score`, `status`); use `-` to clear optional fields |
 | `/appnote <id> <notes>` | Add or update notes on an application |
 | `/delapp <id>` | Delete a tracked application |
 

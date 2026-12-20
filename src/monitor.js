@@ -8,8 +8,9 @@ import { GeminiQuotaExhaustedError } from './matcher.js';
 
 const runningUsers = new Set();
 const SOURCE_ERROR_ALERT_THRESHOLD = 3;
+let reminderCheckRunning = false;
 
-export function parseKeywordList(csv) {
+function parseKeywordList(csv) {
   return String(csv || '')
     .split(',')
     .map((k) => k.trim().toLowerCase())
@@ -44,6 +45,7 @@ export async function checkUserJobs(
     notify,
     notifySourceError = null,
     maxJobsPerSource = 15,
+    maxFetchBytes,
     scraper = scrapeJobsFromSource,
     detailFetcher = fetchJobDetailText,
   }
@@ -82,6 +84,7 @@ export async function checkUserJobs(
       try {
         scraped = await scraper(source.url, {
           maxJobs: maxJobsPerSource,
+          ...(maxFetchBytes ? { maxBytes: maxFetchBytes } : {}),
           extractJobsWithAi: (digest, url, max) =>
             matcher.extractJobsFromPage(digest, url, max),
         });
@@ -118,8 +121,13 @@ export async function checkUserJobs(
       const finalUrl = scraped.finalUrl || source.url;
       const normalizedSourceUrl = normalizeUrlForCompare(source.url);
       const normalizedFinalUrl = normalizeUrlForCompare(finalUrl);
+      let evaluatedForSource = 0;
 
       for (const job of scraped.jobs || []) {
+        if (evaluatedForSource >= maxJobsPerSource) {
+          break;
+        }
+
         const jobKey = buildJobKey(source.url, job, finalUrl);
         if (db.isJobSeen(id, jobKey)) {
           continue;
@@ -153,7 +161,7 @@ export async function checkUserJobs(
           normalizedJobUrl !== normalizedFinalUrl;
 
         if ((!enrichedJob.description || enrichedJob.description.length < 180) && hasOwnDetailUrl) {
-          const detailText = await detailFetcher(enrichedJob.url);
+          const detailText = await detailFetcher(enrichedJob.url, 6_000, maxFetchBytes);
           if (detailText && detailText.length > (enrichedJob.description || '').length) {
             enrichedJob.description = detailText;
           }
@@ -177,6 +185,7 @@ export async function checkUserJobs(
           continue;
         }
 
+        evaluatedForSource += 1;
         summary.newJobsEvaluated += 1;
 
         if (evaluation.isMatch) {
@@ -216,6 +225,7 @@ export async function runScheduledCheckAllUsers({
   notify,
   notifySourceError = null,
   maxJobsPerSource,
+  maxFetchBytes,
 }) {
   const users = db.getAllActiveUsers();
   const results = [];
@@ -226,6 +236,7 @@ export async function runScheduledCheckAllUsers({
       notify,
       notifySourceError,
       maxJobsPerSource,
+      maxFetchBytes,
     });
     results.push({ chatId: user.chat_id, ...res });
     if (res.quotaExhausted) {
@@ -241,28 +252,36 @@ export async function checkDueReminders({
   notifyReminder,
   nowIso = new Date().toISOString(),
 }) {
+  if (reminderCheckRunning) {
+    return { skipped: true, customSent: 0, followupSent: 0, errors: 0 };
+  }
+  reminderCheckRunning = true;
   const result = { customSent: 0, followupSent: 0, errors: 0 };
 
-  for (const app of db.getDueCustomReminders(nowIso)) {
-    try {
-      await notifyReminder(app.chat_id, app, 'custom');
-      db.markReminderSent(app.id);
-      result.customSent += 1;
-    } catch (err) {
-      result.errors += 1;
-      console.error(`[Reminder] Gagal kirim reminder lamaran #${app.id}:`, err.message);
+  try {
+    for (const app of db.getDueCustomReminders(nowIso)) {
+      try {
+        await notifyReminder(app.chat_id, app, 'custom');
+        db.markReminderSent(app.id);
+        result.customSent += 1;
+      } catch (err) {
+        result.errors += 1;
+        console.error(`[Reminder] Gagal kirim reminder lamaran #${app.id}:`, err.message);
+      }
     }
-  }
 
-  for (const app of db.getDueFollowupApplications(nowIso)) {
-    try {
-      await notifyReminder(app.chat_id, app, 'followup');
-      db.markFollowupReminded(app.id, nowIso);
-      result.followupSent += 1;
-    } catch (err) {
-      result.errors += 1;
-      console.error(`[Reminder] Gagal kirim follow-up lamaran #${app.id}:`, err.message);
+    for (const app of db.getDueFollowupApplications(nowIso)) {
+      try {
+        await notifyReminder(app.chat_id, app, 'followup');
+        db.markFollowupReminded(app.id, nowIso);
+        result.followupSent += 1;
+      } catch (err) {
+        result.errors += 1;
+        console.error(`[Reminder] Gagal kirim follow-up lamaran #${app.id}:`, err.message);
+      }
     }
+  } finally {
+    reminderCheckRunning = false;
   }
 
   return result;

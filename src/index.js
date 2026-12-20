@@ -5,9 +5,17 @@ import { BOT_COMMANDS, createTelegramBot } from './bot.js';
 import { checkDueReminders, runScheduledCheckAllUsers } from './monitor.js';
 
 const REMINDER_INTERVAL_MS = 5 * 60_000;
+const SHUTDOWN_WAIT_MS = 5_000;
 
 async function main() {
   validateConfig();
+
+  if (config.allowedChatIds.size === 0) {
+    console.warn(
+      '⚠️ [Security] ALLOWED_CHAT_IDS belum diisi di .env — siapa pun di Telegram dapat mengakses bot ini. ' +
+      'Tambahkan ALLOWED_CHAT_IDS=<chat_id_kamu> di .env untuk membatasi akses.'
+    );
+  }
 
   const db = new BotDatabase(config.dbPath, config.defaultMatchThreshold);
   const matcher = new JobMatcher(config.geminiApiKey, config.geminiModel, {
@@ -21,32 +29,49 @@ async function main() {
     config,
   });
 
+  let shuttingDown = false;
+  let activeAutoCheck = null;
+  let activeReminderCheck = null;
+
   const intervalMs = config.checkIntervalMinutes * 60_000;
-  const runAutoCheck = async () => {
+  const runAutoCheck = () => {
+    if (shuttingDown || activeAutoCheck) return activeAutoCheck;
     console.log(`[Scheduler] Menjalankan auto-check (${new Date().toISOString()})...`);
-    try {
-      const results = await runScheduledCheckAllUsers({
-        db,
-        matcher,
-        notify: notifyUser,
-        notifySourceError,
-        maxJobsPerSource: config.maxJobsPerSource,
-      });
-      console.log('[Scheduler] Selesai:', JSON.stringify(results));
-    } catch (err) {
-      console.error('[Scheduler] Error:', err);
-    }
+    activeAutoCheck = (async () => {
+      try {
+        const results = await runScheduledCheckAllUsers({
+          db,
+          matcher,
+          notify: notifyUser,
+          notifySourceError,
+          maxJobsPerSource: config.maxJobsPerSource,
+          maxFetchBytes: config.maxFetchBytes,
+        });
+        console.log('[Scheduler] Selesai:', JSON.stringify(results));
+      } catch (err) {
+        console.error('[Scheduler] Error:', err);
+      } finally {
+        activeAutoCheck = null;
+      }
+    })();
+    return activeAutoCheck;
   };
 
-  const runReminderCheck = async () => {
-    try {
-      const res = await checkDueReminders({ db, notifyReminder });
-      if (res.customSent > 0 || res.followupSent > 0 || res.errors > 0) {
-        console.log('[Reminder] Selesai:', JSON.stringify(res));
+  const runReminderCheck = () => {
+    if (shuttingDown || activeReminderCheck) return activeReminderCheck;
+    activeReminderCheck = (async () => {
+      try {
+        const res = await checkDueReminders({ db, notifyReminder });
+        if (res.customSent > 0 || res.followupSent > 0 || res.errors > 0) {
+          console.log('[Reminder] Selesai:', JSON.stringify(res));
+        }
+      } catch (err) {
+        console.error('[Reminder] Error:', err);
+      } finally {
+        activeReminderCheck = null;
       }
-    } catch (err) {
-      console.error('[Reminder] Error:', err);
-    }
+    })();
+    return activeReminderCheck;
   };
 
   const timer = setInterval(runAutoCheck, intervalMs);
@@ -75,11 +100,10 @@ async function main() {
       process.exit(1);
     });
 
-  let shuttingDown = false;
-  const shutdown = (signal) => {
+  const shutdown = async (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
-    console.log(`\nMenerima ${signal}, mematikan bot...`);
+    console.log(`\nMenerima ${signal}, mematikan bot secara rapi...`);
     clearInterval(timer);
     clearInterval(reminderTimer);
     if (botStarted) {
@@ -88,6 +112,13 @@ async function main() {
       } catch (err) {
         console.error('[Shutdown] Gagal menghentikan bot:', err.message);
       }
+    }
+    const inflight = [activeAutoCheck, activeReminderCheck].filter(Boolean);
+    if (inflight.length > 0) {
+      await Promise.race([
+        Promise.allSettled(inflight),
+        new Promise((resolve) => setTimeout(resolve, SHUTDOWN_WAIT_MS)),
+      ]);
     }
     try {
       db.close();

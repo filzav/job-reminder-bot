@@ -5,6 +5,15 @@ function parseIntWithDefault(value, fallback) {
   return Number.isNaN(parsed) ? fallback : parsed;
 }
 
+function parseAllowedChatIds(raw) {
+  return new Set(
+    String(raw || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+}
+
 export const config = {
   telegramBotToken: process.env.TELEGRAM_BOT_TOKEN || '',
   geminiApiKey: process.env.GEMINI_API_KEY || '',
@@ -15,6 +24,9 @@ export const config = {
   defaultMatchThreshold: Math.min(100, Math.max(0, parseIntWithDefault(process.env.DEFAULT_MATCH_THRESHOLD, 70))),
   dbPath: process.env.DB_PATH || './data/bot.db',
   maxJobsPerSource: Math.max(1, parseIntWithDefault(process.env.MAX_JOBS_PER_SOURCE, 15)),
+  maxFetchBytes: Math.max(64 * 1024, parseIntWithDefault(process.env.MAX_FETCH_BYTES, 3 * 1024 * 1024)),
+  timezoneOffsetHours: Math.min(14, Math.max(-12, parseIntWithDefault(process.env.TIMEZONE_OFFSET_HOURS, 7))),
+  allowedChatIds: parseAllowedChatIds(process.env.ALLOWED_CHAT_IDS),
 };
 
 export function validateConfig() {

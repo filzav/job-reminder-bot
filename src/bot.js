@@ -2,6 +2,7 @@ import { Telegraf, Markup } from 'telegraf';
 import { parseCvBuffer, normalizeText } from './cvParser.js';
 import { checkUserJobs } from './monitor.js';
 import { GeminiQuotaExhaustedError } from './matcher.js';
+import { assertSafePublicUrl } from './jobScraper.js';
 import {
   parseBatchPipeLines,
   parseCsvRecords,
@@ -10,7 +11,8 @@ import {
 
 const MAX_CV_BYTES = 10 * 1024 * 1024;
 const MAX_TELEGRAM_MSG_LEN = 4000;
-export const APPS_PAGE_SIZE = 10;
+const APPS_PAGE_SIZE = 10;
+const PENDING_EDIT_TTL_MS = 15 * 60_000;
 
 export const BOT_COMMANDS = [
   { command: 'start', description: 'Mulai & panduan singkat bot' },
@@ -182,22 +184,37 @@ function applyApplicationFieldEdit(db, chatId, appId, field, rawValue) {
   return { application: updated };
 }
 
-export function parseReminderDateTime(input) {
+function formatTimezoneOffset(offsetHours = 7) {
+  const sign = offsetHours >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetHours);
+  return `${sign}${String(abs).padStart(2, '0')}:00`;
+}
+
+function getTimezoneLabel(offsetHours = 7) {
+  if (offsetHours === 7) return 'WIB';
+  if (offsetHours === 8) return 'WITA';
+  if (offsetHours === 9) return 'WIT';
+  return `UTC${offsetHours >= 0 ? '+' : ''}${offsetHours}`;
+}
+
+export function parseReminderDateTime(input, offsetHours = 7) {
   const trimmed = String(input || '').trim();
   const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?$/);
   if (!match) return null;
 
   const [, year, month, day, hour = '09', minute = '00'] = match;
-  const isoWithOffset = `${year}-${month}-${day}T${hour}:${minute}:00+07:00`;
+  const isoWithOffset = `${year}-${month}-${day}T${hour}:${minute}:00${formatTimezoneOffset(offsetHours)}`;
   const parsed = new Date(isoWithOffset);
   if (Number.isNaN(parsed.getTime())) return null;
 
-  // Reject impossible calendar dates like 2026-02-31
-  const check = new Date(parsed.getTime() + 7 * 60 * 60 * 1000);
+  // Reject impossible calendar dates like 2026-02-31 or 24:00 rollover
+  const check = new Date(parsed.getTime() + offsetHours * 60 * 60 * 1000);
   if (
     check.getUTCFullYear() !== Number(year) ||
     check.getUTCMonth() + 1 !== Number(month) ||
-    check.getUTCDate() !== Number(day)
+    check.getUTCDate() !== Number(day) ||
+    check.getUTCHours() !== Number(hour) ||
+    check.getUTCMinutes() !== Number(minute)
   ) {
     return null;
   }
@@ -205,17 +222,17 @@ export function parseReminderDateTime(input) {
   return parsed.toISOString();
 }
 
-function formatWibDateTime(iso) {
+function formatLocalDateTime(iso, offsetHours = 7) {
   if (!iso) return '-';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return String(iso).slice(0, 16);
-  const wib = new Date(date.getTime() + 7 * 60 * 60 * 1000);
-  const yyyy = wib.getUTCFullYear();
-  const mm = String(wib.getUTCMonth() + 1).padStart(2, '0');
-  const dd = String(wib.getUTCDate()).padStart(2, '0');
-  const hh = String(wib.getUTCHours()).padStart(2, '0');
-  const min = String(wib.getUTCMinutes()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd} ${hh}:${min} WIB`;
+  const local = new Date(date.getTime() + offsetHours * 60 * 60 * 1000);
+  const yyyy = local.getUTCFullYear();
+  const mm = String(local.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(local.getUTCDate()).padStart(2, '0');
+  const hh = String(local.getUTCHours()).padStart(2, '0');
+  const min = String(local.getUTCMinutes()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd} ${hh}:${min} ${getTimezoneLabel(offsetHours)}`;
 }
 
 function formatShortDate(iso) {
@@ -223,7 +240,7 @@ function formatShortDate(iso) {
   return String(iso).slice(0, 10);
 }
 
-export function formatApplicationDetail(app) {
+export function formatApplicationDetail(app, offsetHours = 7) {
   const meta = APPLICATION_STATUSES[app.status] || { label: app.status, emoji: '📌' };
   const lines = [
     `📌 <b>Lamaran #${app.id}</b>`,
@@ -242,7 +259,7 @@ export function formatApplicationDetail(app) {
   );
   if (app.reminder_at && !app.reminder_sent) {
     const note = app.reminder_note ? ` — ${escapeHtml(truncate(app.reminder_note, 150))}` : '';
-    lines.push(`⏰ <b>Pengingat:</b> ${escapeHtml(formatWibDateTime(app.reminder_at))}${note}`);
+    lines.push(`⏰ <b>Pengingat:</b> ${escapeHtml(formatLocalDateTime(app.reminder_at, offsetHours))}${note}`);
   }
   if (app.notes) {
     lines.push('', `📝 <b>Catatan:</b>\n${escapeHtml(truncate(app.notes, 1000))}`);
@@ -379,12 +396,63 @@ export function formatApplicationList(
   return lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN);
 }
 
-export function escapeHtml(str) {
+function escapeHtml(str) {
   return String(str || '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+async function downloadTelegramFile(ctx, fileId, maxBytes = MAX_CV_BYTES, timeoutMs = 20_000) {
+  const fileLink = await ctx.telegram.getFileLink(fileId);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(fileLink.href, { signal: controller.signal });
+    if (!response.ok) {
+      throw new Error(`Gagal mengunduh file dari Telegram (HTTP ${response.status}).`);
+    }
+    const declaredLen = Number(response.headers?.get?.('content-length') || 0);
+    if (declaredLen > maxBytes) {
+      throw new Error('Ukuran file terlalu besar (maksimal 10 MB).');
+    }
+
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.byteLength > maxBytes) {
+        throw new Error('Ukuran file terlalu besar (maksimal 10 MB).');
+      }
+      return buf;
+    }
+
+    const reader = response.body.getReader();
+    const chunks = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('Ukuran file terlalu besar (maksimal 10 MB).');
+      }
+      chunks.push(Buffer.from(value));
+    }
+    return Buffer.concat(chunks);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function getPendingEdit(pendingEdits, key) {
+  const entry = pendingEdits.get(key);
+  if (!entry) return null;
+  if (entry.expiresAt && Date.now() > entry.expiresAt) {
+    pendingEdits.delete(key);
+    return null;
+  }
+  return entry;
 }
 
 function truncate(str, maxLen) {
@@ -452,6 +520,10 @@ async function safeEditMessage(ctx, chatId, messageId, text, extra = {}) {
 export function createTelegramBot({ token, db, matcher, config }) {
   const bot = new Telegraf(token);
   const pendingEdits = new Map();
+  const tzOffset = config.timezoneOffsetHours ?? 7;
+  const tzLabel = getTimezoneLabel(tzOffset);
+  const allowedChatIds =
+    config.allowedChatIds instanceof Set ? config.allowedChatIds : new Set();
 
   bot.catch(async (err, ctx) => {
     console.error(`[Bot] Unhandled error pada update ${ctx?.updateType || 'unknown'}:`, err);
@@ -464,34 +536,58 @@ export function createTelegramBot({ token, db, matcher, config }) {
     }
   });
 
-  const importBatchItems = (chatId, records) => {
-    let added = 0;
-    let skipped = 0;
-    let failed = 0;
+  // Optional access-control allowlist to prevent unauthorized quota drain & SSRF attempts
+  bot.use(async (ctx, next) => {
+    if (allowedChatIds.size === 0) {
+      return next();
+    }
+    const chatId = ctx.chat?.id ?? ctx.from?.id;
+    if (chatId !== undefined && allowedChatIds.has(String(chatId))) {
+      return next();
+    }
+    console.warn(`[Security] Mengabaikan akses tidak diizinkan dari chat_id=${chatId}`);
+    if (ctx.callbackQuery) {
+      await ctx.answerCbQuery('Akses bot ini dibatasi untuk pemiliknya.', { show_alert: true }).catch(() => {});
+    } else if (ctx.chat?.id) {
+      await ctx.reply('⛔ Bot ini bersifat privat dan hanya dapat diakses oleh pemiliknya.').catch(() => {});
+    }
+  });
 
-    for (const rec of records) {
-      const title = String(rec.title || '').trim();
-      if (!title) {
-        failed += 1;
-        continue;
-      }
+  const importBatchItems = (chatId, records) => {
+    let statusFallbackCount = 0;
+    let urlDroppedCount = 0;
+
+    const prepared = records.map((rec) => {
       const rawUrl = String(rec.url || '').trim();
-      const url = rawUrl && isValidHttpUrl(rawUrl) ? rawUrl : '';
-      const status = normalizeApplicationStatus(rec.status) || 'applied';
-      const { created } = db.createApplication(chatId, {
-        title,
-        company: rec.company || '',
-        location: rec.location || '',
+      let url = '';
+      if (rawUrl) {
+        if (isValidHttpUrl(rawUrl)) {
+          url = rawUrl;
+        } else {
+          urlDroppedCount += 1;
+        }
+      }
+
+      const rawStatus = String(rec.status || '').trim();
+      let status = 'applied';
+      if (rawStatus) {
+        const normalized = normalizeApplicationStatus(rawStatus);
+        if (normalized) {
+          status = normalized;
+        } else {
+          statusFallbackCount += 1;
+        }
+      }
+
+      return {
+        ...rec,
         url,
         status,
-        notes: rec.notes || '',
-        matchScore: rec.matchScore ?? null,
-      });
-      if (created) added += 1;
-      else skipped += 1;
-    }
+      };
+    });
 
-    return { added, skipped, failed };
+    const stats = db.createApplicationsBatch(chatId, prepared);
+    return { ...stats, statusFallbackCount, urlDroppedCount };
   };
 
   const renderAppsPage = (chatId, statusFilter = null, page = 1) => {
@@ -533,13 +629,10 @@ export function createTelegramBot({ token, db, matcher, config }) {
       if (!draft) {
         throw new Error('Gemini mengembalikan teks kosong.');
       }
-      const header = [
-        `✍️ <b>Draft Cover Letter — ${escapeHtml(truncate(job.title, 100))}</b>`,
-        job.company ? `🏢 ${escapeHtml(truncate(job.company, 80))}` : '',
-        '',
-      ]
-        .filter((line, idx) => idx !== 1 || line)
-        .join('\n');
+      const headerLines = [`✍️ <b>Draft Cover Letter — ${escapeHtml(truncate(job.title, 100))}</b>`];
+      if (job.company) headerLines.push(`🏢 ${escapeHtml(truncate(job.company, 80))}`);
+      headerLines.push('', '');
+      const header = headerLines.join('\n');
       await safeEditMessage(
         ctx,
         ctx.chat.id,
@@ -717,43 +810,30 @@ export function createTelegramBot({ token, db, matcher, config }) {
         { parse_mode: 'HTML' }
       );
       try {
-        const fileLink = await ctx.telegram.getFileLink(doc.file_id);
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 20_000);
-        let csvText;
-        try {
-          const response = await fetch(fileLink.href, { signal: controller.signal });
-          if (!response.ok) {
-            throw new Error(`Gagal mengunduh file dari Telegram (HTTP ${response.status}).`);
-          }
-          const buffer = Buffer.from(await response.arrayBuffer());
-          if (buffer.byteLength > MAX_CV_BYTES) {
-            throw new Error('Ukuran file terlalu besar (maksimal 10 MB).');
-          }
-          csvText = buffer.toString('utf8');
-        } finally {
-          clearTimeout(timer);
-        }
+        const buffer = await downloadTelegramFile(ctx, doc.file_id, MAX_CV_BYTES);
+        const csvText = buffer.toString('utf8');
 
         const records = parseCsvRecords(csvText);
         if (records.length === 0) {
           throw new Error('File CSV kosong atau tidak terbaca.');
         }
         const stats = importBatchItems(ctx.chat.id, records);
-        await safeEditMessage(
-          ctx,
-          ctx.chat.id,
-          statusMsg.message_id,
-          [
-            `✅ <b>Import CSV selesai!</b>`,
-            `• Ditambahkan: <b>${stats.added}</b>`,
-            `• Dilewati (duplikat): <b>${stats.skipped}</b>`,
-            `• Baris dilewati (kosong): <b>${stats.failed}</b>`,
-            '',
-            'Cek hasilnya dengan <code>/apps</code>.',
-          ].join('\n'),
-          { parse_mode: 'HTML' }
-        );
+        const summaryLines = [
+          `✅ <b>Import CSV selesai!</b>`,
+          `• Ditambahkan: <b>${stats.added}</b>`,
+          `• Dilewati (duplikat): <b>${stats.skipped}</b>`,
+          `• Baris dilewati (kosong): <b>${stats.failed}</b>`,
+        ];
+        if (stats.statusFallbackCount > 0) {
+          summaryLines.push(`• Status tidak dikenal (jadi <i>applied</i>): <b>${stats.statusFallbackCount}</b>`);
+        }
+        if (stats.urlDroppedCount > 0) {
+          summaryLines.push(`• URL tidak valid (dikosongkan): <b>${stats.urlDroppedCount}</b>`);
+        }
+        summaryLines.push('', 'Cek hasilnya dengan <code>/apps</code>.');
+        await safeEditMessage(ctx, ctx.chat.id, statusMsg.message_id, summaryLines.join('\n'), {
+          parse_mode: 'HTML',
+        });
       } catch (err) {
         await safeEditMessage(
           ctx,
@@ -771,24 +851,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
     });
 
     try {
-      const fileLink = await ctx.telegram.getFileLink(doc.file_id);
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 20_000);
-      let buffer;
-      try {
-        const response = await fetch(fileLink.href, { signal: controller.signal });
-        if (!response.ok) {
-          throw new Error(`Gagal mengunduh file dari Telegram (HTTP ${response.status}).`);
-        }
-        buffer = Buffer.from(await response.arrayBuffer());
-      } finally {
-        clearTimeout(timer);
-      }
-
-      if (buffer.byteLength > MAX_CV_BYTES) {
-        throw new Error('Ukuran file terlalu besar (maksimal 10 MB).');
-      }
-
+      const buffer = await downloadTelegramFile(ctx, doc.file_id, MAX_CV_BYTES);
       const cvText = await parseCvBuffer(buffer, filename, mimeType);
 
       let cvSummary = '';
@@ -903,19 +966,14 @@ export function createTelegramBot({ token, db, matcher, config }) {
       );
     }
 
-    let parsedUrl;
+    let safeUrl;
     try {
-      parsedUrl = new URL(arg);
-      if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
-        throw new Error('Protocol harus http atau https');
-      }
-    } catch {
-      return ctx.reply('❌ URL tidak valid. Pastikan diawali dengan <code>https://</code>.', {
-        parse_mode: 'HTML',
-      });
+      safeUrl = await assertSafePublicUrl(arg);
+    } catch (err) {
+      return ctx.reply(`❌ ${escapeHtml(err.message)}`, { parse_mode: 'HTML' });
     }
 
-    const { added, source } = db.addJobSource(ctx.chat.id, parsedUrl.toString());
+    const { added, source } = db.addJobSource(ctx.chat.id, safeUrl);
     if (!added) {
       return ctx.reply(
         `ℹ️ URL tersebut sudah terdaftar (ID: <code>${source.id}</code>).`,
@@ -978,7 +1036,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
 
   bot.command('threshold', async (ctx) => {
     const arg = ctx.message.text.replace(/^\/threshold(@\w+)?\s*/i, '').trim();
-    const num = Number(arg);
+    const num = /^\d+$/.test(arg) ? Number.parseInt(arg, 10) : NaN;
     if (!arg || Number.isNaN(num) || num < 0 || num > 100) {
       const user = db.ensureUser(ctx.chat.id);
       return ctx.reply(
@@ -1145,17 +1203,20 @@ export function createTelegramBot({ token, db, matcher, config }) {
 
     const records = parseBatchPipeLines(raw);
     const stats = importBatchItems(ctx.chat.id, records);
-    await ctx.reply(
-      [
-        `✅ <b>Import selesai!</b>`,
-        `• Ditambahkan: <b>${stats.added}</b>`,
-        `• Dilewati (duplikat): <b>${stats.skipped}</b>`,
-        `• Baris dilewati (kosong): <b>${stats.failed}</b>`,
-        '',
-        'Cek hasilnya dengan <code>/apps</code>.',
-      ].join('\n'),
-      { parse_mode: 'HTML' }
-    );
+    const summaryLines = [
+      `✅ <b>Import selesai!</b>`,
+      `• Ditambahkan: <b>${stats.added}</b>`,
+      `• Dilewati (duplikat): <b>${stats.skipped}</b>`,
+      `• Baris dilewati (kosong): <b>${stats.failed}</b>`,
+    ];
+    if (stats.statusFallbackCount > 0) {
+      summaryLines.push(`• Status tidak dikenal (jadi <i>applied</i>): <b>${stats.statusFallbackCount}</b>`);
+    }
+    if (stats.urlDroppedCount > 0) {
+      summaryLines.push(`• URL tidak valid (dikosongkan): <b>${stats.urlDroppedCount}</b>`);
+    }
+    summaryLines.push('', 'Cek hasilnya dengan <code>/apps</code>.');
+    await ctx.reply(summaryLines.join('\n'), { parse_mode: 'HTML' });
   });
 
   bot.command('filters', async (ctx) => {
@@ -1251,7 +1312,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
     if (!match) {
       return ctx.reply(
         [
-          'Format pengingat (waktu <b>WIB</b>):',
+          `Format pengingat (waktu <b>${escapeHtml(tzLabel)}</b>):`,
           '<code>/remindapp &lt;id&gt; YYYY-MM-DD [HH:MM] [catatan]</code>',
           '',
           'Contoh:',
@@ -1264,7 +1325,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
     }
 
     const appId = Number.parseInt(match[1], 10);
-    const iso = parseReminderDateTime(match[2]);
+    const iso = parseReminderDateTime(match[2], tzOffset);
     if (!iso) {
       return ctx.reply('❌ Format tanggal/jam tidak valid. Gunakan <code>YYYY-MM-DD</code> atau <code>YYYY-MM-DD HH:MM</code>.', {
         parse_mode: 'HTML',
@@ -1276,7 +1337,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
       return ctx.reply(`❌ Lamaran ID <code>${appId}</code> tidak ditemukan.`, { parse_mode: 'HTML' });
     }
     await ctx.reply(
-      `⏰ <b>Pengingat diset untuk Lamaran #${updated.id}!</b>\nWaktu: ${escapeHtml(formatWibDateTime(updated.reminder_at))}\n\n${formatApplicationDetail(updated)}`,
+      `⏰ <b>Pengingat diset untuk Lamaran #${updated.id}!</b>\nWaktu: ${escapeHtml(formatLocalDateTime(updated.reminder_at, tzOffset))}\n\n${formatApplicationDetail(updated, tzOffset)}`,
       {
         parse_mode: 'HTML',
         disable_web_page_preview: true,
@@ -1300,7 +1361,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
         const company = app.company ? ` — ${escapeHtml(truncate(app.company, 50))}` : '';
         const note = app.reminder_note ? `\n    └ ${escapeHtml(truncate(app.reminder_note, 100))}` : '';
         lines.push(
-          `<b>[${app.id}]</b> ${escapeHtml(formatWibDateTime(app.reminder_at))}\n    ${escapeHtml(truncate(app.title, 70))}${company}${note}`
+          `<b>[${app.id}]</b> ${escapeHtml(formatLocalDateTime(app.reminder_at, tzOffset))}\n    ${escapeHtml(truncate(app.title, 70))}${company}${note}`
         );
       }
     }
@@ -1309,7 +1370,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
 
   bot.command('followupdays', async (ctx) => {
     const arg = ctx.message.text.replace(/^\/followupdays(@\w+)?\s*/i, '').trim();
-    const num = Number(arg);
+    const num = /^\d+$/.test(arg) ? Number.parseInt(arg, 10) : NaN;
     if (!arg || Number.isNaN(num) || num < 0 || num > 90) {
       const user = db.ensureUser(ctx.chat.id);
       return ctx.reply(
@@ -1467,11 +1528,18 @@ export function createTelegramBot({ token, db, matcher, config }) {
       });
     }
     const id = Number.parseInt(arg, 10);
-    const removed = db.removeApplication(ctx.chat.id, id);
-    if (!removed) {
+    const app = db.getApplicationById(ctx.chat.id, id);
+    if (!app) {
       return ctx.reply(`❌ Lamaran ID <code>${id}</code> tidak ditemukan.`, { parse_mode: 'HTML' });
     }
-    await ctx.reply(`🗑️ Lamaran ID <code>${id}</code> berhasil dihapus.`, { parse_mode: 'HTML' });
+    pendingEdits.delete(String(ctx.chat.id));
+    await ctx.reply(
+      `⚠️ <b>Yakin mau hapus Lamaran #${app.id}?</b>\n💼 ${escapeHtml(truncate(app.title, 100))}${app.company ? ` — ${escapeHtml(truncate(app.company, 80))}` : ''}`,
+      {
+        parse_mode: 'HTML',
+        reply_markup: buildDeleteConfirmKeyboard(app.id),
+      }
+    );
   });
 
   // Inline button: mark notified job as applied
@@ -1504,7 +1572,8 @@ export function createTelegramBot({ token, db, matcher, config }) {
       buttons.push([Markup.button.url('🔗 Buka Lowongan', seen.url)]);
     }
     buttons.push([
-      Markup.button.callback(`📌 Kelola Lamaran (#${application.id})`, `appview:${application.id}`),
+      Markup.button.callback(`📌 Kelola (#${application.id})`, `appview:${application.id}`),
+      Markup.button.callback('✍️ Cover Letter', `cljob:${jobKey}`),
     ]);
     try {
       await ctx.editMessageReplyMarkup(Markup.inlineKeyboard(buttons).reply_markup);
@@ -1611,7 +1680,11 @@ export function createTelegramBot({ token, db, matcher, config }) {
       return ctx.answerCbQuery('Lamaran tidak ditemukan atau sudah dihapus.', { show_alert: true });
     }
     const meta = EDITABLE_FIELDS[field];
-    pendingEdits.set(String(ctx.chat.id), { appId, field });
+    pendingEdits.set(String(ctx.chat.id), {
+      appId,
+      field,
+      expiresAt: Date.now() + PENDING_EDIT_TTL_MS,
+    });
     await ctx.answerCbQuery(`Kirim nilai baru untuk ${meta.label}`);
     const clearTip = meta.optional ? '\n<i>(Kirim <code>-</code> untuk mengosongkan.)</i>' : '';
     await ctx.reply(
@@ -1716,7 +1789,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
       return next();
     }
     const key = String(ctx.chat.id);
-    const pending = pendingEdits.get(key);
+    const pending = getPendingEdit(pendingEdits, key);
     if (!pending) {
       return next();
     }
@@ -1780,6 +1853,7 @@ export function createTelegramBot({ token, db, matcher, config }) {
       notify: notifyUser,
       notifySourceError,
       maxJobsPerSource: config.maxJobsPerSource,
+      maxFetchBytes: config.maxFetchBytes,
     });
 
     if (result.skipped && result.reason === 'already_running') {

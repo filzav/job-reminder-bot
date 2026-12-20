@@ -1,12 +1,4 @@
-function escapeCsvCell(value) {
-  const str = String(value ?? '');
-  if (/[",\r\n]/.test(str)) {
-    return `"${str.replace(/"/g, '""')}"`;
-  }
-  return str;
-}
-
-export const APPLICATION_CSV_HEADERS = [
+const APPLICATION_CSV_HEADERS = [
   'id',
   'title',
   'company',
@@ -19,6 +11,22 @@ export const APPLICATION_CSV_HEADERS = [
   'updated_at',
 ];
 
+function neutralizeCsvFormula(str) {
+  // Prevent spreadsheet formula injection (DDE) in Excel / LibreOffice / Google Sheets
+  if (/^[=+\-@\t\r]/.test(str)) {
+    return `'${str}`;
+  }
+  return str;
+}
+
+function escapeCsvCell(value) {
+  const safe = neutralizeCsvFormula(String(value ?? ''));
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
 export function serializeApplicationsCsv(applications) {
   const rows = [APPLICATION_CSV_HEADERS.join(',')];
   for (const app of applications || []) {
@@ -30,7 +38,16 @@ export function serializeApplicationsCsv(applications) {
   return `\uFEFF${rows.join('\r\n')}\r\n`;
 }
 
-export function parseCsvLine(line) {
+function stripFormulaGuard(value) {
+  // Reverse leading quote inserted during export only for formula-like prefixes
+  const str = String(value ?? '');
+  if (/^'[=+\-@\t\r]/.test(str)) {
+    return str.slice(1);
+  }
+  return str;
+}
+
+function parseCsvLine(line) {
   const cells = [];
   let current = '';
   let inQuotes = false;
@@ -58,7 +75,14 @@ export function parseCsvLine(line) {
     }
   }
   cells.push(current);
-  return cells.map((c) => c.trim());
+  return cells.map((c) => stripFormulaGuard(c.trim()));
+}
+
+function parseValidIso(raw) {
+  const str = String(raw || '').trim();
+  if (!str) return null;
+  const ms = Date.parse(str);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
 }
 
 export function parseCsvRecords(csvText) {
@@ -119,11 +143,16 @@ export function parseCsvRecords(csvText) {
   const idxStatus = colIndex(['status']);
   const idxNotes = colIndex(['notes', 'note', 'catatan']);
   const idxScore = colIndex(['match_score', 'score', 'skor']);
+  const idxAppliedAt = colIndex(['applied_at', 'tanggal_apply']);
+  const idxUpdatedAt = colIndex(['updated_at', 'terakhir_update']);
 
   return rawLines.slice(1).map((line) => {
     const cells = parseCsvLine(line);
     const rawScore = idxScore !== -1 ? cells[idxScore] : '';
-    const parsedScore = rawScore !== '' && !Number.isNaN(Number(rawScore)) ? Math.round(Number(rawScore)) : null;
+    const parsedScore =
+      rawScore !== '' && !Number.isNaN(Number(rawScore))
+        ? Math.min(100, Math.max(0, Math.round(Number(rawScore))))
+        : null;
     return {
       title: idxTitle !== -1 ? cells[idxTitle] || '' : '',
       company: idxCompany !== -1 ? cells[idxCompany] || '' : '',
@@ -132,6 +161,8 @@ export function parseCsvRecords(csvText) {
       status: idxStatus !== -1 ? cells[idxStatus] || 'applied' : 'applied',
       notes: idxNotes !== -1 ? cells[idxNotes] || '' : '',
       matchScore: parsedScore,
+      appliedAt: idxAppliedAt !== -1 ? parseValidIso(cells[idxAppliedAt]) : null,
+      updatedAt: idxUpdatedAt !== -1 ? parseValidIso(cells[idxUpdatedAt]) : null,
     };
   });
 }

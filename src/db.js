@@ -10,18 +10,35 @@ function normalizeTextForCompare(str) {
     .toLowerCase();
 }
 
+function escapeLikePattern(str) {
+  return String(str || '').replace(/[\\%_]/g, '\\$&');
+}
+
 export class BotDatabase {
   constructor(dbPath = './data/bot.db', defaultThreshold = 70) {
-    if (dbPath !== ':memory:') {
-      const dir = path.dirname(path.resolve(dbPath));
+    this.isMemory = dbPath === ':memory:';
+    const resolvedPath = this.isMemory ? dbPath : path.resolve(dbPath);
+    if (!this.isMemory) {
+      const dir = path.dirname(resolvedPath);
       fs.mkdirSync(dir, { recursive: true });
     }
-    this.db = new DatabaseSync(dbPath);
+    this.db = new DatabaseSync(resolvedPath);
+    if (!this.isMemory) {
+      try {
+        fs.chmodSync(resolvedPath, 0o600);
+      } catch {
+        // Ignore on filesystems that do not support POSIX chmod (e.g. Windows)
+      }
+    }
     this.defaultThreshold = defaultThreshold;
     this.init();
   }
 
   init() {
+    this.db.exec(`PRAGMA busy_timeout = 5000;`);
+    if (!this.isMemory) {
+      this.db.exec(`PRAGMA journal_mode = WAL;`);
+    }
     this.db.exec(`
       PRAGMA foreign_keys = ON;
 
@@ -95,6 +112,19 @@ export class BotDatabase {
     this.addColumnIfMissing('applications', 'reminder_note', "TEXT DEFAULT ''");
     this.addColumnIfMissing('applications', 'reminder_sent', 'INTEGER NOT NULL DEFAULT 0');
     this.addColumnIfMissing('applications', 'followup_reminded_at', 'TEXT');
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_apps_chat_status_updated
+        ON applications(chat_id, status, updated_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_apps_chat_updated
+        ON applications(chat_id, updated_at DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_apps_reminder_due
+        ON applications(reminder_sent, reminder_at);
+      CREATE INDEX IF NOT EXISTS idx_apps_followup_due
+        ON applications(status, followup_reminded_at);
+      CREATE INDEX IF NOT EXISTS idx_seen_jobs_source
+        ON seen_jobs(source_id);
+    `);
   }
 
   addColumnIfMissing(table, column, definition) {
@@ -311,19 +341,21 @@ export class BotDatabase {
 
   getUserStats(chatId) {
     const id = String(chatId);
-    const sourcesCount = this.db
-      .prepare(`SELECT COUNT(*) AS count FROM job_sources WHERE chat_id = ?`)
-      .get(id).count;
-    const seenCount = this.db
-      .prepare(`SELECT COUNT(*) AS count FROM seen_jobs WHERE chat_id = ?`)
-      .get(id).count;
-    const matchedCount = this.db
-      .prepare(`SELECT COUNT(*) AS count FROM seen_jobs WHERE chat_id = ? AND notified = 1`)
-      .get(id).count;
-    const applicationsCount = this.db
-      .prepare(`SELECT COUNT(*) AS count FROM applications WHERE chat_id = ?`)
-      .get(id).count;
-    return { sourcesCount, seenCount, matchedCount, applicationsCount };
+    const row = this.db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM job_sources WHERE chat_id = ?) AS sourcesCount,
+           (SELECT COUNT(*) FROM seen_jobs WHERE chat_id = ?) AS seenCount,
+           (SELECT COUNT(*) FROM seen_jobs WHERE chat_id = ? AND notified = 1) AS matchedCount,
+           (SELECT COUNT(*) FROM applications WHERE chat_id = ?) AS applicationsCount`
+      )
+      .get(id, id, id, id);
+    return {
+      sourcesCount: row.sourcesCount,
+      seenCount: row.seenCount,
+      matchedCount: row.matchedCount,
+      applicationsCount: row.applicationsCount,
+    };
   }
 
   findDuplicateApplication(chatId, { jobKey = null, title = '', company = '', url = '' } = {}) {
@@ -361,7 +393,18 @@ export class BotDatabase {
 
   createApplication(
     chatId,
-    { jobKey = null, title, company = '', location = '', url = '', matchScore = null, status = 'applied', notes = '' }
+    {
+      jobKey = null,
+      title,
+      company = '',
+      location = '',
+      url = '',
+      matchScore = null,
+      status = 'applied',
+      notes = '',
+      appliedAt = null,
+      updatedAt = null,
+    }
   ) {
     this.ensureUser(chatId);
     const id = String(chatId);
@@ -377,6 +420,8 @@ export class BotDatabase {
     }
 
     const now = new Date().toISOString();
+    const finalAppliedAt = appliedAt || now;
+    const finalUpdatedAt = updatedAt || finalAppliedAt;
     const result = this.db
       .prepare(
         `INSERT INTO applications
@@ -393,13 +438,100 @@ export class BotDatabase {
         matchScore ?? null,
         String(status || 'applied').trim().toLowerCase(),
         String(notes || '').trim(),
-        now,
-        now
+        finalAppliedAt,
+        finalUpdatedAt
       );
     return {
       created: true,
       application: this.getApplicationById(id, result.lastInsertRowid),
     };
+  }
+
+  createApplicationsBatch(chatId, records = []) {
+    this.ensureUser(chatId);
+    const id = String(chatId);
+    const existingRows = this.db
+      .prepare(`SELECT job_key, title, company, url FROM applications WHERE chat_id = ?`)
+      .all(id);
+
+    const seenKeys = new Set();
+    const seenUrls = new Set();
+    const seenCompanyTitles = new Set();
+
+    for (const row of existingRows) {
+      if (row.job_key) seenKeys.add(row.job_key);
+      const normUrl = normalizeUrlForCompare(row.url);
+      if (normUrl) seenUrls.add(normUrl);
+      const normTitle = normalizeTextForCompare(row.title);
+      const normCompany = normalizeTextForCompare(row.company);
+      if (normTitle) seenCompanyTitles.add(`${normCompany}::${normTitle}`);
+    }
+
+    const insertStmt = this.db.prepare(
+      `INSERT INTO applications
+       (chat_id, job_key, title, company, location, url, match_score, status, notes, applied_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    const now = new Date().toISOString();
+    let added = 0;
+    let skipped = 0;
+    let failed = 0;
+
+    this.db.exec('BEGIN');
+    try {
+      for (const rec of records) {
+        const title = String(rec?.title || '').trim();
+        if (!title) {
+          failed += 1;
+          continue;
+        }
+        const company = String(rec.company || '').trim();
+        const location = String(rec.location || '').trim();
+        const cleanUrl = String(rec.url || '').trim().replace(/#.*$/, '');
+        const normUrl = normalizeUrlForCompare(cleanUrl);
+        const normTitle = normalizeTextForCompare(title);
+        const normCompany = normalizeTextForCompare(company);
+        const pairKey = `${normCompany}::${normTitle}`;
+        const jobKey = rec.jobKey || null;
+
+        if (
+          (jobKey && seenKeys.has(jobKey)) ||
+          (normUrl && seenUrls.has(normUrl)) ||
+          seenCompanyTitles.has(pairKey)
+        ) {
+          skipped += 1;
+          continue;
+        }
+
+        const appliedAt = rec.appliedAt || now;
+        const updatedAt = rec.updatedAt || appliedAt;
+        insertStmt.run(
+          id,
+          jobKey,
+          title,
+          company,
+          location,
+          cleanUrl,
+          rec.matchScore ?? null,
+          String(rec.status || 'applied').trim().toLowerCase(),
+          String(rec.notes || '').trim(),
+          appliedAt,
+          updatedAt
+        );
+
+        if (jobKey) seenKeys.add(jobKey);
+        if (normUrl) seenUrls.add(normUrl);
+        seenCompanyTitles.add(pairKey);
+        added += 1;
+      }
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+
+    return { added, skipped, failed };
   }
 
   getApplicationById(chatId, appId) {
@@ -443,17 +575,17 @@ export class BotDatabase {
   }
 
   searchApplications(chatId, query, limit = 20) {
-    const q = `%${String(query || '').trim()}%`;
+    const q = `%${escapeLikePattern(String(query || '').trim())}%`;
     return this.db
       .prepare(
         `SELECT * FROM applications
          WHERE chat_id = ?
            AND (
-             title LIKE ? COLLATE NOCASE
-             OR company LIKE ? COLLATE NOCASE
-             OR location LIKE ? COLLATE NOCASE
-             OR notes LIKE ? COLLATE NOCASE
-             OR url LIKE ? COLLATE NOCASE
+             title LIKE ? ESCAPE '\\' COLLATE NOCASE
+             OR company LIKE ? ESCAPE '\\' COLLATE NOCASE
+             OR location LIKE ? ESCAPE '\\' COLLATE NOCASE
+             OR notes LIKE ? ESCAPE '\\' COLLATE NOCASE
+             OR url LIKE ? ESCAPE '\\' COLLATE NOCASE
            )
          ORDER BY updated_at DESC, id DESC
          LIMIT ?`
@@ -467,14 +599,14 @@ export class BotDatabase {
     const existing = this.getApplicationById(id, aid);
     if (!existing) return null;
 
-    const now = new Date().toISOString();
+    // Intentionally keep updated_at intact so scheduling a reminder does not reorder /apps
     this.db
       .prepare(
         `UPDATE applications
-         SET reminder_at = ?, reminder_note = ?, reminder_sent = 0, updated_at = ?
+         SET reminder_at = ?, reminder_note = ?, reminder_sent = 0
          WHERE chat_id = ? AND id = ?`
       )
-      .run(reminderAtIso, String(reminderNote || '').trim(), now, id, aid);
+      .run(reminderAtIso, String(reminderNote || '').trim(), id, aid);
     return this.getApplicationById(id, aid);
   }
 
@@ -484,14 +616,13 @@ export class BotDatabase {
     const existing = this.getApplicationById(id, aid);
     if (!existing) return null;
 
-    const now = new Date().toISOString();
     this.db
       .prepare(
         `UPDATE applications
-         SET reminder_at = NULL, reminder_note = '', reminder_sent = 0, updated_at = ?
+         SET reminder_at = NULL, reminder_note = '', reminder_sent = 0
          WHERE chat_id = ? AND id = ?`
       )
-      .run(now, id, aid);
+      .run(id, aid);
     return this.getApplicationById(id, aid);
   }
 
@@ -523,24 +654,18 @@ export class BotDatabase {
   }
 
   getDueFollowupApplications(nowIso = new Date().toISOString()) {
-    const nowMs = Date.parse(nowIso);
-    const rows = this.db
+    return this.db
       .prepare(
         `SELECT a.*, u.followup_days
          FROM applications a
          JOIN users u ON u.chat_id = a.chat_id
          WHERE a.status = 'applied'
            AND a.followup_reminded_at IS NULL
-           AND u.followup_days > 0`
+           AND u.followup_days > 0
+           AND julianday(?) - julianday(a.applied_at) >= u.followup_days
+         ORDER BY a.applied_at ASC`
       )
-      .all();
-
-    return rows.filter((row) => {
-      const appliedMs = Date.parse(row.applied_at);
-      if (Number.isNaN(appliedMs)) return false;
-      const thresholdMs = row.followup_days * 24 * 60 * 60 * 1000;
-      return nowMs - appliedMs >= thresholdMs;
-    });
+      .all(nowIso);
   }
 
   markFollowupReminded(appId, nowIso = new Date().toISOString()) {
@@ -566,21 +691,10 @@ export class BotDatabase {
   }
 
   updateApplicationStatus(chatId, appId, status, notes = undefined) {
-    const id = String(chatId);
-    const aid = Number(appId);
-    const existing = this.getApplicationById(id, aid);
-    if (!existing) return null;
-
-    const now = new Date().toISOString();
-    const nextNotes = notes === undefined ? existing.notes : String(notes).trim();
-    this.db
-      .prepare(
-        `UPDATE applications
-         SET status = ?, notes = ?, updated_at = ?
-         WHERE chat_id = ? AND id = ?`
-      )
-      .run(String(status).toLowerCase(), nextNotes, now, id, aid);
-    return this.getApplicationById(id, aid);
+    return this.updateApplication(chatId, appId, {
+      status,
+      ...(notes !== undefined ? { notes } : {}),
+    });
   }
 
   updateApplicationNotes(chatId, appId, notes) {
@@ -615,12 +729,14 @@ export class BotDatabase {
         : existing.status;
     const nextScore =
       updates.matchScore !== undefined ? updates.matchScore : existing.match_score;
+    const resetFollowup = existing.status !== 'applied' && nextStatus === 'applied';
+    const nextFollowupRemindedAt = resetFollowup ? null : existing.followup_reminded_at;
 
     const now = new Date().toISOString();
     this.db
       .prepare(
         `UPDATE applications
-         SET title = ?, company = ?, location = ?, url = ?, match_score = ?, status = ?, notes = ?, updated_at = ?
+         SET title = ?, company = ?, location = ?, url = ?, match_score = ?, status = ?, notes = ?, followup_reminded_at = ?, updated_at = ?
          WHERE chat_id = ? AND id = ?`
       )
       .run(
@@ -631,6 +747,7 @@ export class BotDatabase {
         nextScore ?? null,
         nextStatus,
         nextNotes,
+        nextFollowupRemindedAt,
         now,
         id,
         aid

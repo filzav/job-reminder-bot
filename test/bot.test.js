@@ -2,7 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BotDatabase } from '../src/db.js';
 import { parseCvBuffer } from '../src/cvParser.js';
-import { buildJobKey, extractHtmlDigest, parseJsonJobs, scrapeJobsFromSource } from '../src/jobScraper.js';
+import {
+  assertSafePublicUrl,
+  buildJobKey,
+  extractHtmlDigest,
+  isBlockedIp,
+  parseJsonJobs,
+  scrapeJobsFromSource,
+  stripHtml,
+} from '../src/jobScraper.js';
 import {
   checkDueReminders,
   checkUserJobs,
@@ -280,11 +288,14 @@ test('scrapeJobsFromSource: ignores non-URL RSS guid and handles XHTML fallback'
       );
     };
 
-    const rssRes = await scrapeJobsFromSource('https://example.com/feed.rss');
+    const rssRes = await scrapeJobsFromSource('https://example.com/feed.rss', {
+      skipSafetyCheck: true,
+    });
     assert.equal(rssRes.sourceType, 'rss');
     assert.equal(rssRes.jobs[0].url, 'https://example.com/feed.rss');
 
     const xhtmlRes = await scrapeJobsFromSource('https://example.com/careers', {
+      skipSafetyCheck: true,
       extractJobsWithAi: async () => [{ title: 'Backend Dev', url: 'https://example.com/jobs/1' }],
     });
     assert.equal(xhtmlRes.sourceType, 'html');
@@ -835,4 +846,203 @@ test('JobMatcher: passes preferences to evaluateMatch and drafts cover letter', 
     'Visa sponsorship'
   );
   assert.match(draft, /Dear Hiring Manager/);
+});
+
+test('security: SSRF protection blocks private IPs, metadata, and unsafe redirects', async () => {
+  assert.equal(isBlockedIp('127.0.0.1'), true);
+  assert.equal(isBlockedIp('169.254.169.254'), true);
+  assert.equal(isBlockedIp('10.0.0.5'), true);
+  assert.equal(isBlockedIp('172.16.0.1'), true);
+  assert.equal(isBlockedIp('192.168.1.10'), true);
+  assert.equal(isBlockedIp('::1'), true);
+  assert.equal(isBlockedIp('::ffff:127.0.0.1'), true);
+  assert.equal(isBlockedIp('93.184.216.34'), false);
+
+  await assert.rejects(() => assertSafePublicUrl('http://localhost:3000/secret'), /internal/);
+  await assert.rejects(() => assertSafePublicUrl('http://metadata.google.internal/'), /internal/);
+  await assert.rejects(
+    () =>
+      assertSafePublicUrl('https://evil.example.com', {
+        lookup: async () => [{ address: '127.0.0.1', family: 4 }],
+      }),
+    /IP internal/
+  );
+  const okUrl = await assertSafePublicUrl('https://public.example.com/jobs', {
+    lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+  });
+  assert.equal(okUrl, 'https://public.example.com/jobs');
+
+  // stripHtml spacing & non-HTTP URL filtering
+  assert.equal(stripHtml('<p>Hello</p><p>World</p>'), 'Hello World');
+  const sanitized = parseJsonJobs(
+    [{ title: 'Role', url: 'javascript:alert(1)' }],
+    'https://public.example.com/api'
+  );
+  assert.equal(sanitized[0].url, 'https://public.example.com/api');
+});
+
+test('security & edge cases: CSV formula neutralization, timestamp round-trip, and response size cap', async () => {
+  const csv = serializeApplicationsCsv([
+    {
+      id: 1,
+      title: '=HYPERLINK("http://evil")',
+      company: 'Acme',
+      location: 'Remote',
+      url: 'https://acme.com/1',
+      match_score: 80,
+      status: 'applied',
+      notes: '+SUM(A1:A2)',
+      applied_at: '2026-12-01T10:00:00.000Z',
+      updated_at: '2026-12-02T10:00:00.000Z',
+    },
+  ]);
+  assert.match(csv, /'=HYPERLINK/);
+  assert.match(csv, /'\+SUM/);
+
+  const reparsed = parseCsvRecords(csv);
+  assert.equal(reparsed[0].title, '=HYPERLINK("http://evil")');
+  assert.equal(reparsed[0].notes, '+SUM(A1:A2)');
+  assert.equal(reparsed[0].appliedAt, '2026-12-01T10:00:00.000Z');
+  assert.equal(reparsed[0].updatedAt, '2026-12-02T10:00:00.000Z');
+
+  // Response size cap in scrapeJobsFromSource
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () =>
+      new Response('X'.repeat(5000), {
+        status: 200,
+        headers: { 'content-type': 'text/html', 'content-length': '5000' },
+      });
+    await assert.rejects(
+      () => scrapeJobsFromSource('https://public.example.com/big', { skipSafetyCheck: true, maxBytes: 1000 }),
+      /terlalu besar/
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('db hardening: LIKE escaping, O(N+M) batch import, reminder preserves updated_at, status resets followup', () => {
+  const db = new BotDatabase(':memory:', 70);
+  const batch1 = db.createApplicationsBatch('101', [
+    { title: 'QA Engineer', company: 'Stockbit', url: 'https://stockbit.com/1', appliedAt: '2026-11-01T00:00:00.000Z' },
+    { title: 'QA Engineer', company: 'Stockbit', url: 'https://stockbit.com/1/' }, // intra-batch dup
+    { title: '', company: 'Bad' }, // invalid empty title
+    { title: 'SDET_Lead', company: 'Acme', url: 'https://acme.com/2' },
+  ]);
+  assert.deepEqual(batch1, { added: 2, skipped: 1, failed: 1 });
+
+  // SQL LIKE wildcard escaping
+  assert.equal(db.searchApplications('101', '%').length, 0);
+  assert.equal(db.searchApplications('101', '_').length, 1);
+
+  const [sdet] = db.searchApplications('101', 'SDET_Lead');
+  const originalUpdatedAt = sdet.updated_at;
+  const withReminder = db.setApplicationReminder('101', sdet.id, '2026-12-30T02:00:00.000Z', 'Call HR');
+  assert.equal(withReminder.updated_at, originalUpdatedAt);
+
+  // Returning status to applied resets followup_reminded_at
+  db.markFollowupReminded(sdet.id, '2026-12-10T00:00:00.000Z');
+  db.updateApplicationStatus('101', sdet.id, 'interview');
+  const backToApplied = db.updateApplicationStatus('101', sdet.id, 'applied');
+  assert.equal(backToApplied.followup_reminded_at, null);
+
+  db.close();
+});
+
+test('concurrency & limits: unseen maxJobs cap, reminder overlap lock, and priority Gemini queue', async () => {
+  // 1. maxJobsPerSource applies after skipping seen jobs
+  const db = new BotDatabase(':memory:', 70);
+  db.saveUserCv('303', { text: 'Senior QA Engineer CV with sufficient length.', filename: 'cv.pdf' });
+  const { source } = db.addJobSource('303', 'https://jobs.example.com/feed.rss');
+  const seenKey = buildJobKey('https://jobs.example.com/feed.rss', { url: 'https://jobs.example.com/1' });
+  db.markJobSeen('303', { sourceId: source.id, jobKey: seenKey, title: 'Old Job', url: 'https://jobs.example.com/1', notified: false });
+
+  const evaluated = [];
+  const res = await checkUserJobs('303', {
+    db,
+    maxJobsPerSource: 1,
+    scraper: async () => ({
+      sourceType: 'rss',
+      finalUrl: 'https://jobs.example.com/feed.rss',
+      jobs: [
+        { title: 'Old Job', url: 'https://jobs.example.com/1', description: 'QA '.repeat(80) },
+        { title: 'New Job A', url: 'https://jobs.example.com/2', description: 'QA '.repeat(80) },
+        { title: 'New Job B', url: 'https://jobs.example.com/3', description: 'QA '.repeat(80) },
+      ],
+    }),
+    matcher: {
+      evaluateMatch: async (_cv, job) => {
+        evaluated.push(job.title);
+        return { score: 60, isMatch: false, summary: '', matchingPoints: [], missingSkills: [] };
+      },
+    },
+    notify: async () => {},
+  });
+  assert.deepEqual(evaluated, ['New Job A']);
+  assert.equal(res.newJobsEvaluated, 1);
+
+  // 2. checkDueReminders overlap guard prevents double-sending
+  const { application: remApp } = db.createApplication('303', { title: 'QA', company: 'Co' });
+  db.setApplicationReminder('303', remApp.id, '2026-12-01T00:00:00.000Z', 'Ping');
+  let resolveSend;
+  let sendCount = 0;
+  const firstRun = checkDueReminders({
+    db,
+    nowIso: '2026-12-20T00:00:00.000Z',
+    notifyReminder: () =>
+      new Promise((resolve) => {
+        sendCount += 1;
+        resolveSend = resolve;
+      }),
+  });
+  const overlapRun = await checkDueReminders({
+    db,
+    nowIso: '2026-12-20T00:00:00.000Z',
+    notifyReminder: async () => {
+      sendCount += 1;
+    },
+  });
+  assert.equal(overlapRun.skipped, true);
+  resolveSend();
+  await firstRun;
+  assert.equal(sendCount, 1);
+
+  // 3. Priority queue runs cover letter ahead of queued background evaluateMatch calls
+  const order = [];
+  const matcher = new JobMatcher('fake-key', 'gemini-3.5-flash-lite', {
+    minDelayMs: 0,
+    maxRetries: 0,
+  });
+  let releaseFirst;
+  matcher.ai = {
+    models: {
+      generateContent: (req) => {
+        if (order.length === 0) {
+          order.push('bg1');
+          return new Promise((resolve) => {
+            releaseFirst = () => resolve({ text: '{"score":50,"summary":"ok","matchingPoints":[],"missingSkills":[]}' });
+          });
+        }
+        const tag = req.contents.includes('cover letter') ? 'priority-cl' : 'bg2';
+        order.push(tag);
+        if (tag === 'priority-cl') {
+          return Promise.resolve({ text: 'Draft cover letter' });
+        }
+        return Promise.resolve({ text: '{"score":50,"summary":"ok","matchingPoints":[],"missingSkills":[]}' });
+      },
+    },
+  };
+  const p1 = matcher.evaluateMatch('cv', { title: 'Job 1', description: 'd' }, 70);
+  const p2 = matcher.evaluateMatch('cv', { title: 'Job 2', description: 'd' }, 70);
+  const p3 = matcher.draftCoverLetter('cv', { title: 'Job 3' });
+  releaseFirst();
+  await Promise.all([p1, p2, p3]);
+  assert.deepEqual(order, ['bg1', 'priority-cl', 'bg2']);
+
+  // 4. Timezone offset & 24:00 rollover rejection
+  assert.equal(parseReminderDateTime('2026-12-24 24:00', 7), null);
+  assert.equal(parseReminderDateTime('2026-12-24 14:30', 0), '2026-12-24T14:30:00.000Z');
+
+  db.close();
 });

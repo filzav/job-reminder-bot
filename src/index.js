@@ -8,7 +8,10 @@ async function main() {
   validateConfig();
 
   const db = new BotDatabase(config.dbPath, config.defaultMatchThreshold);
-  const matcher = new JobMatcher(config.geminiApiKey, config.geminiModel);
+  const matcher = new JobMatcher(config.geminiApiKey, config.geminiModel, {
+    minDelayMs: config.geminiMinDelayMs,
+    maxRetries: config.geminiMaxRetries,
+  });
   const { bot, notifyUser } = createTelegramBot({
     token: config.telegramBotToken,
     db,

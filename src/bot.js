@@ -457,6 +457,13 @@ export function createTelegramBot({ token, db, matcher, config }) {
       `• Lowongan cocok (notif dikirim): ${result.matchesFound}`,
     ];
 
+    if (result.quotaExhausted) {
+      lines.push(
+        '',
+        '⏸️ <b>Scan dihentikan sementara karena kuota harian Gemini habis.</b>\nCoba kurangi <code>MAX_JOBS_PER_SOURCE</code> atau naikkan <code>CHECK_INTERVAL_MINUTES</code> di <code>.env</code>.'
+      );
+    }
+
     if (result.sourceErrors.length > 0) {
       lines.push('', '⚠️ <b>Beberapa sumber gagal diakses:</b>');
       for (const e of result.sourceErrors.slice(0, 5)) {

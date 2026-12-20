@@ -5,7 +5,11 @@ import { parseCvBuffer } from '../src/cvParser.js';
 import { buildJobKey, extractHtmlDigest, parseJsonJobs, scrapeJobsFromSource } from '../src/jobScraper.js';
 import { checkUserJobs } from '../src/monitor.js';
 import { formatMatchNotification } from '../src/bot.js';
-import { JobMatcher } from '../src/matcher.js';
+import {
+  GeminiQuotaExhaustedError,
+  JobMatcher,
+  parseRetryDelayMs,
+} from '../src/matcher.js';
 
 test('BotDatabase: CRUD users, CV, job sources, and seen jobs', () => {
   const db = new BotDatabase(':memory:', 70);
@@ -347,4 +351,102 @@ test('formatMatchNotification: truncates oversized fields to stay within Telegra
     { label: huge }
   );
   assert.ok(msg.length <= 4000, `Expected <= 4000, got ${msg.length}`);
+});
+
+test('parseRetryDelayMs: parses Gemini retry delays and clamps range', () => {
+  assert.equal(parseRetryDelayMs(new Error('{"retryDelay":"7s"}')), 7000);
+  assert.equal(parseRetryDelayMs(new Error('Please retry in 12.5s.')), 12500);
+  assert.equal(parseRetryDelayMs(new Error('retry in 500ms')), 1000);
+  assert.equal(parseRetryDelayMs(new Error('{"retryDelay":"120s"}')), 60000);
+  assert.equal(parseRetryDelayMs(new Error('generic error')), null);
+});
+
+test('JobMatcher: retries transient 429/503 with retryDelay and paces sequential calls', async () => {
+  const sleeps = [];
+  const matcher = new JobMatcher('fake-key', 'gemini-3.5-flash-lite', {
+    minDelayMs: 4000,
+    maxRetries: 2,
+    sleep: async (ms) => sleeps.push(ms),
+  });
+
+  let attempts = 0;
+  matcher.ai = {
+    models: {
+      generateContent: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error('{"error":{"code":429,"message":"Rate limit. Please retry in 6s"}}');
+        }
+        return { text: '{"score":82,"summary":"Cocok","matchingPoints":["JS"],"missingSkills":[]}' };
+      },
+    },
+  };
+
+  const res1 = await matcher.evaluateMatch('cv', { title: 'Dev', description: 'JS' }, 70);
+  assert.equal(res1.score, 82);
+  assert.equal(attempts, 2);
+  assert.equal(sleeps[0], 6000);
+
+  // Second call immediately after should trigger pacing sleep
+  const sleepsBeforeSecond = sleeps.length;
+  await matcher.evaluateMatch('cv', { title: 'Dev 2', description: 'JS' }, 70);
+  assert.ok(sleeps.length > sleepsBeforeSecond, 'Expected pacing sleep before second call');
+  assert.ok(sleeps[sleepsBeforeSecond] > 0 && sleeps[sleepsBeforeSecond] <= 4000);
+});
+
+test('JobMatcher: throws GeminiQuotaExhaustedError immediately on daily quota without retrying', async () => {
+  const sleeps = [];
+  const matcher = new JobMatcher('fake-key', 'gemini-3.5-flash-lite', {
+    minDelayMs: 4000,
+    maxRetries: 3,
+    sleep: async (ms) => sleeps.push(ms),
+  });
+
+  let attempts = 0;
+  matcher.ai = {
+    models: {
+      generateContent: async () => {
+        attempts += 1;
+        throw new Error(
+          '{"error":{"code":429,"message":"Quota exceeded for GenerateRequestsPerDayPerProjectPerModel-FreeTier"}}'
+        );
+      },
+    },
+  };
+
+  await assert.rejects(
+    () => matcher.evaluateMatch('cv', { title: 'Dev', description: 'JS' }, 70),
+    GeminiQuotaExhaustedError
+  );
+  assert.equal(attempts, 1);
+  assert.equal(sleeps.length, 0);
+});
+
+test('monitor checkUserJobs: stops immediately on GeminiQuotaExhaustedError without blaming site', async () => {
+  const db = new BotDatabase(':memory:', 70);
+  db.saveUserCv('555', { text: 'Backend Node.js Developer CV with sufficient length.', filename: 'cv.pdf' });
+  db.addJobSource('555', 'https://site-a.example.com/careers');
+  db.addJobSource('555', 'https://site-b.example.com/careers');
+
+  let scrapedCount = 0;
+  const fakeScraper = async () => {
+    scrapedCount += 1;
+    throw new GeminiQuotaExhaustedError('Kuota harian Gemini API habis (429).');
+  };
+
+  const result = await checkUserJobs('555', {
+    db,
+    matcher: {},
+    notify: async () => {},
+    scraper: fakeScraper,
+  });
+
+  assert.equal(result.quotaExhausted, true);
+  assert.equal(scrapedCount, 1);
+  assert.equal(result.sourceErrors.length, 1);
+  assert.equal(result.sourceErrors[0].url, 'Gemini API');
+  const sources = db.listJobSources('555');
+  assert.equal(sources[0].last_error, null);
+
+  db.close();
 });

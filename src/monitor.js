@@ -4,6 +4,7 @@ import {
   normalizeUrlForCompare,
   scrapeJobsFromSource,
 } from './jobScraper.js';
+import { GeminiQuotaExhaustedError } from './matcher.js';
 
 const runningUsers = new Set();
 
@@ -41,10 +42,11 @@ export async function checkUserJobs(
     notifyErrors: [],
     newJobsEvaluated: 0,
     matchesFound: 0,
+    quotaExhausted: false,
   };
 
   try {
-    for (const source of sources) {
+    outer: for (const source of sources) {
       summary.sourcesChecked += 1;
       let scraped;
       try {
@@ -58,6 +60,11 @@ export async function checkUserJobs(
           error: null,
         });
       } catch (err) {
+        if (err instanceof GeminiQuotaExhaustedError) {
+          summary.quotaExhausted = true;
+          summary.sourceErrors.push({ url: 'Gemini API', error: err.message });
+          break outer;
+        }
         const message = err?.message || String(err);
         db.updateSourceStatus(source.id, { error: message });
         summary.sourceErrors.push({ url: source.url, error: message });
@@ -96,6 +103,11 @@ export async function checkUserJobs(
             user.match_threshold
           );
         } catch (err) {
+          if (err instanceof GeminiQuotaExhaustedError) {
+            summary.quotaExhausted = true;
+            summary.sourceErrors.push({ url: 'Gemini API', error: err.message });
+            break outer;
+          }
           console.error(`[Monitor] Gagal evaluasi job "${enrichedJob.title}":`, err.message);
           continue;
         }
@@ -144,6 +156,10 @@ export async function runScheduledCheckAllUsers({ db, matcher, notify, maxJobsPe
       maxJobsPerSource,
     });
     results.push({ chatId: user.chat_id, ...res });
+    if (res.quotaExhausted) {
+      console.warn('[Scheduler] Kuota harian Gemini habis, menghentikan siklus untuk user tersisa.');
+      break;
+    }
   }
   return results;
 }

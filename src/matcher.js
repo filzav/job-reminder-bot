@@ -16,10 +16,95 @@ function safeJsonParse(text, fallback) {
   }
 }
 
+export class GeminiQuotaExhaustedError extends Error {
+  constructor(message = 'Kuota harian Gemini API habis. Silakan tunggu reset kuota atau cek billing di Google AI Studio.') {
+    super(message);
+    this.name = 'GeminiQuotaExhaustedError';
+  }
+}
+
+export function isDailyQuotaError(err) {
+  const msg = String(err?.message || err || '');
+  return /per\s*day|PerDay|daily|limit:\s*0\b/i.test(msg);
+}
+
+export function isRateLimitOrTransientError(err) {
+  const status = err?.status || err?.code;
+  if (status === 429 || status === 503) return true;
+  const msg = String(err?.message || err || '');
+  return /\b(429|503)\b|RESOURCE_EXHAUSTED|UNAVAILABLE|high demand|quota|rate[- ]?limit/i.test(msg);
+}
+
+export function parseRetryDelayMs(err) {
+  const msg = String(err?.message || err || '');
+  const jsonDelay = msg.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)(ms|s)"/i);
+  if (jsonDelay) {
+    const value = Number(jsonDelay[1]);
+    const ms = jsonDelay[2].toLowerCase() === 'ms' ? value : value * 1000;
+    return Math.min(60_000, Math.max(1_000, Math.ceil(ms)));
+  }
+
+  const textDelay = msg.match(/retry\s+in\s+(\d+(?:\.\d+)?)\s*(ms|s)/i);
+  if (textDelay) {
+    const value = Number(textDelay[1]);
+    const ms = textDelay[2].toLowerCase() === 'ms' ? value : value * 1000;
+    return Math.min(60_000, Math.max(1_000, Math.ceil(ms)));
+  }
+
+  return null;
+}
+
+const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export class JobMatcher {
-  constructor(apiKey, model = 'gemini-3.5-flash-lite') {
+  constructor(apiKey, model = 'gemini-3.5-flash-lite', options = {}) {
     this.ai = new GoogleGenAI({ apiKey });
     this.model = model;
+    this.minDelayMs = Math.max(0, options.minDelayMs ?? 4500);
+    this.maxRetries = Math.max(0, options.maxRetries ?? 2);
+    this._sleep = options.sleep || defaultSleep;
+    this._lastCallAt = 0;
+    this._queue = Promise.resolve();
+  }
+
+  async _generateWithRetry(request) {
+    const run = async () => {
+      for (let attempt = 0; attempt <= this.maxRetries; attempt += 1) {
+        const now = Date.now();
+        const elapsed = now - this._lastCallAt;
+        if (this._lastCallAt > 0 && elapsed < this.minDelayMs) {
+          await this._sleep(this.minDelayMs - elapsed);
+        }
+
+        this._lastCallAt = Date.now();
+        try {
+          return await this.ai.models.generateContent(request);
+        } catch (err) {
+          if (isDailyQuotaError(err)) {
+            throw new GeminiQuotaExhaustedError(
+              'Kuota harian Gemini API habis (429). Cek batas/usage di https://aistudio.google.com/rate-limit.'
+            );
+          }
+
+          if (attempt < this.maxRetries && isRateLimitOrTransientError(err)) {
+            const backoffMs =
+              parseRetryDelayMs(err) ??
+              Math.min(60_000, Math.max(this.minDelayMs, 4_000) * 2 ** attempt);
+            console.warn(
+              `[Matcher] Rate limit / transient error (attempt ${attempt + 1}/${this.maxRetries + 1}), retry dalam ${Math.round(backoffMs / 1000)}s...`
+            );
+            await this._sleep(backoffMs);
+            continue;
+          }
+
+          throw err;
+        }
+      }
+    };
+
+    const resultPromise = this._queue.then(run, run);
+    this._queue = resultPromise.catch(() => {});
+    return resultPromise;
   }
 
   async summarizeCv(cvText) {
@@ -31,7 +116,7 @@ export class JobMatcher {
 CV:
 ${cvText.slice(0, 12_000)}`;
 
-    const response = await this.ai.models.generateContent({
+    const response = await this._generateWithRetry({
       model: this.model,
       contents: prompt,
       config: {
@@ -55,7 +140,7 @@ Aturan:
 Konten halaman:
 ${pageDigest}`;
 
-    const response = await this.ai.models.generateContent({
+    const response = await this._generateWithRetry({
       model: this.model,
       contents: prompt,
       config: {
@@ -109,7 +194,7 @@ ${cvText.slice(0, 12_000)}
 === LOWONGAN KERJA ===
 ${jobContext.slice(0, 8_000)}`;
 
-    const response = await this.ai.models.generateContent({
+    const response = await this._generateWithRetry({
       model: this.model,
       contents: prompt,
       config: {

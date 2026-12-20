@@ -31,6 +31,7 @@ import {
   getPendingEdit,
   importBatchItems,
   safeEditMessage,
+  sendChatActionSafe,
 } from '../helpers.js';
 
 export function registerApplicationHandlers(bot, { db, matcher, pendingEdits, tzOffset }) {
@@ -53,9 +54,31 @@ export function registerApplicationHandlers(bot, { db, matcher, pendingEdits, tz
       parse_mode: 'HTML',
       disable_web_page_preview: true,
     };
-    const replyMarkup = buildAppsListKeyboard(apps, statusFilter, safePage, totalPages);
+    const replyMarkup = buildAppsListKeyboard(apps, statusFilter, safePage, totalPages, counts);
     if (replyMarkup) extra.reply_markup = replyMarkup;
     return { text, extra };
+  };
+
+  const sendRemindersView = async (ctx) => {
+    const list = db.listUpcomingReminders(ctx.chat.id, 20);
+    const user = db.ensureUser(ctx.chat.id);
+    const lines = [
+      '⏰ <b>Daftar Pengingat Aktif</b>',
+      `<i>Auto follow-up Applied: ${user.followup_days > 0 ? `${user.followup_days} hari` : 'Nonaktif'} (/followupdays)</i>`,
+      '',
+    ];
+    if (list.length === 0) {
+      lines.push('Belum ada pengingat khusus. Tambah dengan:\n<code>/remindapp &lt;id&gt; YYYY-MM-DD HH:MM catatan</code>');
+    } else {
+      for (const app of list) {
+        const company = app.company ? ` — ${escapeHtml(truncate(app.company, 50))}` : '';
+        const note = app.reminder_note ? `\n<i>${escapeHtml(truncate(app.reminder_note, 100))}</i>` : '';
+        lines.push(
+          `<b>[${app.id}]</b> ${escapeHtml(formatLocalDateTime(app.reminder_at, tzOffset))}\n${escapeHtml(truncate(app.title, 70))}${company}${note}`
+        );
+      }
+    }
+    return ctx.reply(lines.join('\n'), { parse_mode: 'HTML' });
   };
 
   const generateAndReplyCoverLetter = async (ctx, job) => {
@@ -66,6 +89,7 @@ export function registerApplicationHandlers(bot, { db, matcher, pendingEdits, tz
       );
     }
 
+    await sendChatActionSafe(ctx, 'typing');
     const statusMsg = await ctx.reply(
       `✍️ Membuat draft cover letter untuk <b>${escapeHtml(truncate(job.title, 100))}</b>...`,
       { parse_mode: 'HTML' }
@@ -76,14 +100,14 @@ export function registerApplicationHandlers(bot, { db, matcher, pendingEdits, tz
       if (!draft) {
         throw new Error('Gemini mengembalikan teks kosong.');
       }
-      const headerLines = [`✍️ <b>Draft Cover Letter — ${escapeHtml(truncate(job.title, 100))}</b>`];
-      if (job.company) headerLines.push(`🏢 ${escapeHtml(truncate(job.company, 80))}`);
-      headerLines.push('', '');
+      const headerLines = [`✍️ <b>Draft Cover Letter · ${escapeHtml(truncate(job.title, 100))}</b>`];
+      if (job.company) headerLines.push(escapeHtml(truncate(job.company, 80)));
+      headerLines.push('', `<blockquote>${escapeHtml(truncate(draft, 3500))}</blockquote>`);
       await safeEditMessage(
         ctx,
         ctx.chat.id,
         statusMsg.message_id,
-        `${headerLines.join('\n')}${escapeHtml(truncate(draft, 3500))}`,
+        headerLines.join('\n'),
         { parse_mode: 'HTML', disable_web_page_preview: true }
       );
     } catch (err) {
@@ -198,6 +222,7 @@ export function registerApplicationHandlers(bot, { db, matcher, pendingEdits, tz
     if (apps.length === 0) {
       return ctx.reply('ℹ️ Belum ada lamaran untuk di-export.');
     }
+    await sendChatActionSafe(ctx, 'upload_document');
     const csv = serializeApplicationsCsv(apps);
     const today = new Date().toISOString().slice(0, 10);
     await ctx.replyWithDocument(
@@ -282,26 +307,11 @@ export function registerApplicationHandlers(bot, { db, matcher, pendingEdits, tz
     );
   });
 
-  bot.command('reminders', async (ctx) => {
-    const list = db.listUpcomingReminders(ctx.chat.id, 20);
-    const user = db.ensureUser(ctx.chat.id);
-    const lines = [
-      '⏰ <b>Daftar Pengingat Aktif</b>',
-      `<i>Auto follow-up Applied: ${user.followup_days > 0 ? `${user.followup_days} hari` : 'Nonaktif'} (/followupdays)</i>`,
-      '',
-    ];
-    if (list.length === 0) {
-      lines.push('Belum ada pengingat khusus. Tambah dengan:\n<code>/remindapp &lt;id&gt; YYYY-MM-DD HH:MM catatan</code>');
-    } else {
-      for (const app of list) {
-        const company = app.company ? ` — ${escapeHtml(truncate(app.company, 50))}` : '';
-        const note = app.reminder_note ? `\n    └ ${escapeHtml(truncate(app.reminder_note, 100))}` : '';
-        lines.push(
-          `<b>[${app.id}]</b> ${escapeHtml(formatLocalDateTime(app.reminder_at, tzOffset))}\n    ${escapeHtml(truncate(app.title, 70))}${company}${note}`
-        );
-      }
-    }
-    await ctx.reply(lines.join('\n'), { parse_mode: 'HTML' });
+  bot.command('reminders', (ctx) => sendRemindersView(ctx));
+
+  bot.action('nav:reminders', async (ctx) => {
+    await ctx.answerCbQuery();
+    await sendRemindersView(ctx);
   });
 
   bot.command('followupdays', async (ctx) => {

@@ -84,31 +84,67 @@ export function formatShortDate(iso) {
   return String(iso).slice(0, 10);
 }
 
+const MONTH_SHORT_ID = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+
+export function formatCompactDate(iso) {
+  if (!iso) return '-';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return formatShortDate(iso);
+  const now = new Date();
+  const diffDays = Math.floor((now.setUTCHours(0, 0, 0, 0) - new Date(date).setUTCHours(0, 0, 0, 0)) / 86_400_000);
+  if (diffDays === 0) return 'Hari ini';
+  if (diffDays === 1) return 'Kemarin';
+  if (diffDays > 1 && diffDays < 7) return `${diffDays} hari lalu`;
+  return `${date.getUTCDate()} ${MONTH_SHORT_ID[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+}
+
+export function formatScoreBar(score, segments = 5) {
+  const clamped = Math.min(100, Math.max(0, Number(score) || 0));
+  const filled = Math.round((clamped / 100) * segments);
+  return `${'▰'.repeat(filled)}${'▱'.repeat(segments - filled)}`;
+}
+
+const PIPELINE_STEPS = ['applied', 'screening', 'test', 'interview', 'offer'];
+
+function formatPipelineIndicator(status) {
+  if (status === 'rejected') return '❌ Proses berakhir (Rejected)';
+  if (status === 'withdrawn') return '🚫 Dibatalkan (Withdrawn)';
+  const currentIdx = PIPELINE_STEPS.indexOf(status);
+  if (currentIdx === -1) return '';
+  return PIPELINE_STEPS.map((step, idx) => {
+    const label = APPLICATION_STATUSES[step].label;
+    if (idx < currentIdx) return `<s>${label}</s>`;
+    if (idx === currentIdx) return `<b>[${label}]</b>`;
+    return label;
+  }).join(' › ');
+}
+
 export function formatMatchNotification(job, evaluation, source) {
   const scoreEmoji = evaluation.score >= 85 ? '🔥' : '✅';
-  const lines = [
-    `${scoreEmoji} <b>Lowongan Cocok Ditemukan! (${evaluation.score}/100)</b>`,
-    '',
-    `💼 <b>Posisi:</b> ${escapeHtml(truncate(job.title, 200))}`,
-  ];
+  const bar = formatScoreBar(evaluation.score);
+  const metaParts = [];
+  if (job.company) metaParts.push(escapeHtml(truncate(job.company, 100)));
+  if (job.location) metaParts.push(escapeHtml(truncate(job.location, 80)));
 
-  if (job.company) lines.push(`🏢 <b>Perusahaan:</b> ${escapeHtml(truncate(job.company, 120))}`);
-  if (job.location) lines.push(`📍 <b>Lokasi:</b> ${escapeHtml(truncate(job.location, 120))}`);
-  if (source?.label) lines.push(`🌐 <b>Sumber:</b> ${escapeHtml(truncate(source.label, 120))}`);
+  const lines = [
+    `${scoreEmoji} <b>${escapeHtml(truncate(job.title, 200))}</b>`,
+    metaParts.length > 0 ? metaParts.join(' · ') : '',
+    `<code>${bar}</code> <b>${evaluation.score}/100</b>${source?.label ? ` · ${escapeHtml(truncate(source.label, 80))}` : ''}`,
+  ].filter(Boolean);
 
   if (evaluation.summary) {
-    lines.push('', `📝 <b>Ringkasan:</b>\n${escapeHtml(truncate(evaluation.summary, 1200))}`);
+    lines.push('', `<blockquote>${escapeHtml(truncate(evaluation.summary, 1100))}</blockquote>`);
   }
 
   if (evaluation.matchingPoints?.length > 0) {
-    lines.push('', '✨ <b>Kenapa Cocok dengan CV Kamu:</b>');
+    lines.push('', '<b>Cocok dengan CV:</b>');
     for (const point of evaluation.matchingPoints.slice(0, 3)) {
       lines.push(`• ${escapeHtml(truncate(point, 350))}`);
     }
   }
 
   if (evaluation.missingSkills?.length > 0) {
-    lines.push('', '⚠️ <b>Perlu Diperhatikan / Gap Skill:</b>');
+    lines.push('', '<b>Perlu diperhatikan:</b>');
     for (const skill of evaluation.missingSkills.slice(0, 3)) {
       lines.push(`• ${escapeHtml(truncate(skill, 350))}`);
     }
@@ -119,32 +155,36 @@ export function formatMatchNotification(job, evaluation, source) {
 
 export function formatApplicationDetail(app, offsetHours = 7) {
   const meta = APPLICATION_STATUSES[app.status] || { label: app.status, emoji: '📌' };
+  const subtitle = [
+    app.company ? escapeHtml(truncate(app.company, 120)) : '',
+    app.location ? escapeHtml(truncate(app.location, 100)) : '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
   const lines = [
-    `📌 <b>Lamaran #${app.id}</b>`,
-    '',
-    `💼 <b>Posisi:</b> ${escapeHtml(truncate(app.title, 200))}`,
+    `${meta.emoji} <b>#${app.id} · ${escapeHtml(truncate(app.title, 200))}</b>`,
   ];
-  if (app.company) lines.push(`🏢 <b>Perusahaan:</b> ${escapeHtml(truncate(app.company, 120))}`);
-  if (app.location) lines.push(`📍 <b>Lokasi:</b> ${escapeHtml(truncate(app.location, 120))}`);
+  if (subtitle) lines.push(subtitle);
+
+  const pipeline = formatPipelineIndicator(app.status);
+  if (pipeline) lines.push('', pipeline);
+
+  const infoLines = [];
   if (app.match_score !== null && app.match_score !== undefined) {
-    lines.push(`🎯 <b>Skor Cocok:</b> ${app.match_score}/100`);
+    infoLines.push(`Skor: <code>${formatScoreBar(app.match_score)}</code> <b>${app.match_score}/100</b>`);
   }
-  lines.push(
-    `📊 <b>Status:</b> ${meta.emoji} ${escapeHtml(meta.label)}`,
-    `📅 <b>Tanggal Apply:</b> ${escapeHtml(formatShortDate(app.applied_at))}`,
-    `🕒 <b>Terakhir Update:</b> ${escapeHtml(formatShortDate(app.updated_at))}`
-  );
+  infoLines.push(`Status: <b>${escapeHtml(meta.label)}</b>`);
+  infoLines.push(`Apply: ${escapeHtml(formatShortDate(app.applied_at))} · Update: ${escapeHtml(formatCompactDate(app.updated_at))}`);
+  lines.push('', ...infoLines);
+
   if (app.reminder_at && !app.reminder_sent) {
     const note = app.reminder_note ? ` — ${escapeHtml(truncate(app.reminder_note, 150))}` : '';
-    lines.push(`⏰ <b>Pengingat:</b> ${escapeHtml(formatLocalDateTime(app.reminder_at, offsetHours))}${note}`);
+    lines.push(`⏰ Pengingat: <b>${escapeHtml(formatLocalDateTime(app.reminder_at, offsetHours))}</b>${note}`);
   }
   if (app.notes) {
-    lines.push('', `📝 <b>Catatan:</b>\n${escapeHtml(truncate(app.notes, 1000))}`);
+    lines.push('', `<blockquote>${escapeHtml(truncate(app.notes, 1000))}</blockquote>`);
   }
-  lines.push(
-    '',
-    `<i>Tip: <code>/remindapp ${app.id} YYYY-MM-DD HH:MM catatan</code> atau <code>/appnote ${app.id} catatan</code></i>`
-  );
   return lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN);
 }
 
@@ -156,16 +196,16 @@ export function formatApplicationList(
 ) {
   const countLabel = totalCount !== null ? ` (${totalCount})` : '';
   const title = statusFilter
-    ? `📋 <b>Daftar Lamaran (${APPLICATION_STATUSES[statusFilter]?.emoji || ''} ${escapeHtml(APPLICATION_STATUSES[statusFilter]?.label || statusFilter)}${totalCount !== null ? ` • ${totalCount}` : ''})</b>`
-    : `📋 <b>Daftar Lamaran Kamu${countLabel}</b>`;
+    ? `📋 <b>Lamaran · ${APPLICATION_STATUSES[statusFilter]?.emoji || ''} ${escapeHtml(APPLICATION_STATUSES[statusFilter]?.label || statusFilter)}${countLabel}</b>`
+    : `📋 <b>Daftar Lamaran${countLabel}</b>`;
 
   const summaryParts = Object.entries(APPLICATION_STATUSES)
     .filter(([key]) => (counts[key] || 0) > 0)
-    .map(([key, meta]) => `${meta.emoji} ${meta.label}: <b>${counts[key]}</b>`);
+    .map(([key, meta]) => `${meta.emoji} ${counts[key]}`);
 
   const lines = [title];
   if (summaryParts.length > 0) {
-    lines.push(summaryParts.join(' • '));
+    lines.push(summaryParts.join('  '));
   }
   if (totalPages > 1) {
     lines.push(`<i>Halaman ${page} dari ${totalPages}</i>`);
@@ -176,25 +216,38 @@ export function formatApplicationList(
     lines.push(
       statusFilter
         ? 'Belum ada lamaran dengan status ini.'
-        : 'Belum ada lamaran tersimpan. Klik <b>✅ Tandai Applied</b> di notif lowongan, atau tambah manual lewat:\n<code>/apply Posisi | Perusahaan | https://url-opsional</code>'
+        : 'Belum ada lamaran tersimpan. Klik <b>Tandai Applied</b> di notifikasi lowongan, atau ketik:\n<code>/apply Posisi | Perusahaan | URL</code>'
     );
     return lines.join('\n');
   }
 
   for (const app of apps) {
     const meta = APPLICATION_STATUSES[app.status] || { label: app.status, emoji: '📌' };
-    const companyText = app.company ? ` — ${escapeHtml(truncate(app.company, 60))}` : '';
+    const companyText = app.company ? ` — ${escapeHtml(truncate(app.company, 50))}` : '';
     const remBadge = app.reminder_at && !app.reminder_sent ? ' ⏰' : '';
     lines.push(
-      `<b>[${app.id}]</b> ${meta.emoji} ${escapeHtml(truncate(app.title, 80))}${companyText}${remBadge}\n    └ <i>${escapeHtml(meta.label)}</i> • ${escapeHtml(formatShortDate(app.updated_at))}`
+      `<b>[${app.id}]</b> ${meta.emoji} ${escapeHtml(truncate(app.title, 70))}${companyText}${remBadge}\n<i>${escapeHtml(meta.label)} · ${escapeHtml(formatCompactDate(app.updated_at))}</i>`
     );
   }
 
-  lines.push(
-    '',
-    'Ketuk tombol <b>#ID</b> di bawah, cari dengan <code>/searchapp</code>, atau backup via <code>/exportapps</code>.'
-  );
   return lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN);
+}
+
+export function buildMainMenuKeyboard() {
+  return Markup.inlineKeyboard([
+    [
+      Markup.button.callback('🔎 Scan Lowongan', 'nav:check'),
+      Markup.button.callback('📋 Lamaran', 'appspage:all:1'),
+    ],
+    [
+      Markup.button.callback('🌐 URL Sumber', 'nav:sources'),
+      Markup.button.callback('🎛️ Filter & Prefs', 'nav:filters'),
+    ],
+    [
+      Markup.button.callback('📊 Status', 'nav:status'),
+      Markup.button.callback('⏰ Pengingat', 'nav:reminders'),
+    ],
+  ]).reply_markup;
 }
 
 export function buildApplicationKeyboard(app) {
@@ -202,21 +255,28 @@ export function buildApplicationKeyboard(app) {
   if (isValidHttpUrl(app.url)) {
     rows.push([Markup.button.url('🔗 Buka Lowongan', app.url)]);
   }
-  const statusKeys = Object.keys(APPLICATION_STATUSES);
-  const makeStatusBtn = (key) => {
+
+  const makeBtn = (key) => {
     const meta = APPLICATION_STATUSES[key];
-    const prefix = app.status === key ? '• ' : '';
-    return Markup.button.callback(`${prefix}${meta.emoji} ${meta.label}`, `appst:${app.id}:${key}`);
+    const active = app.status === key;
+    return Markup.button.callback(
+      active ? `✓ ${meta.label}` : `${meta.emoji} ${meta.label}`,
+      `appst:${app.id}:${key}`
+    );
   };
-  for (let i = 0; i < statusKeys.length; i += 2) {
-    const pair = [makeStatusBtn(statusKeys[i])];
-    if (statusKeys[i + 1]) pair.push(makeStatusBtn(statusKeys[i + 1]));
-    rows.push(pair);
-  }
-  rows.push([Markup.button.callback('✍️ Draft Cover Letter', `clapp:${app.id}`)]);
+
+  // Compact 3-row mobile-friendly pipeline grid
+  rows.push([makeBtn('applied'), makeBtn('screening'), makeBtn('test')]);
+  rows.push([makeBtn('interview'), makeBtn('offer')]);
+  rows.push([makeBtn('rejected'), makeBtn('withdrawn')]);
+
   rows.push([
+    Markup.button.callback('✍️ Cover Letter', `clapp:${app.id}`),
     Markup.button.callback('✏️ Edit Data', `appedit:${app.id}`),
-    Markup.button.callback('🗑️ Hapus', `appdel:${app.id}`),
+  ]);
+  rows.push([
+    Markup.button.callback('⬅️ Daftar', 'appspage:all:1'),
+    Markup.button.callback(`🗑️ Hapus #${app.id}`, `appdel:${app.id}`),
   ]);
   return Markup.inlineKeyboard(rows).reply_markup;
 }
@@ -230,8 +290,25 @@ export function buildDeleteConfirmKeyboard(appId) {
   ]).reply_markup;
 }
 
-export function buildAppsListKeyboard(apps, statusFilter, page, totalPages) {
+export function buildAppsListKeyboard(apps, statusFilter, page, totalPages, counts = {}) {
   const rows = [];
+
+  // Status filter chips row (shows "Semua" plus active statuses that have rows)
+  const chipKeys = ['applied', 'screening', 'test', 'interview', 'offer', 'rejected', 'withdrawn'].filter(
+    (k) => (counts[k] || 0) > 0 || k === statusFilter
+  );
+  if (chipKeys.length > 0) {
+    const chips = [
+      Markup.button.callback(statusFilter ? 'Semua' : '✓ Semua', 'appspage:all:1'),
+      ...chipKeys.slice(0, 3).map((k) => {
+        const meta = APPLICATION_STATUSES[k];
+        const label = statusFilter === k ? `✓ ${meta.label}` : `${meta.emoji} ${counts[k] || 0}`;
+        return Markup.button.callback(label, `appspage:${k}:1`);
+      }),
+    ];
+    rows.push(chips);
+  }
+
   const quickApps = apps.slice(0, APPS_PAGE_SIZE);
   for (let i = 0; i < quickApps.length; i += 5) {
     rows.push(

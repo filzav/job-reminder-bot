@@ -74,6 +74,16 @@ export function applyApplicationFieldEdit(db, chatId, appId, field, rawValue) {
   return { application: updated };
 }
 
+export async function sendChatActionSafe(ctx, action = 'typing') {
+  try {
+    if (ctx?.chat?.id && typeof ctx.sendChatAction === 'function') {
+      await ctx.sendChatAction(action);
+    }
+  } catch {
+    // Non-critical micro-interaction; ignore transient failures
+  }
+}
+
 export async function safeEditMessage(ctx, chatId, messageId, text, extra = {}) {
   const safeText =
     text.length > MAX_TELEGRAM_MSG_LEN ? `${text.slice(0, MAX_TELEGRAM_MSG_LEN - 1)}…` : text;

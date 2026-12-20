@@ -3,34 +3,191 @@ import { checkUserJobs } from '../../monitor.js';
 import { assertSafePublicUrl } from '../../jobScraper.js';
 import { parseCsvRecords } from '../../csvUtils.js';
 import { MAX_CV_BYTES } from '../constants.js';
-import { escapeHtml, truncate } from '../formatters.js';
+import { buildMainMenuKeyboard, escapeHtml, truncate } from '../formatters.js';
 import {
   downloadTelegramFile,
   formatImportSummary,
   importBatchItems,
   isClearToken,
   safeEditMessage,
+  sendChatActionSafe,
 } from '../helpers.js';
 
 export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, notifySourceError }) {
+  const sendSourcesView = async (ctx) => {
+    const sources = db.listJobSources(ctx.chat.id);
+    if (sources.length === 0) {
+      return ctx.reply(
+        'ℹ️ Belum ada URL lowongan yang didaftarkan.\nTambahkan dengan:\n<code>/addurl https://weworkremotely.com/remote-jobs.rss</code>',
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    const lines = [`🌐 <b>URL Sumber (${sources.length})</b>`, ''];
+    for (const s of sources) {
+      const errs = s.consecutive_errors || 0;
+      const badge = s.last_error
+        ? errs >= 3
+          ? `🔴 Gagal ${errs}×`
+          : '🟡 Error'
+        : s.last_checked_at
+        ? '🟢 Aktif'
+        : '⚪ Baru';
+      const detail = s.last_error
+        ? ` — ${escapeHtml(truncate(s.last_error, 60))}`
+        : s.source_type && s.source_type !== 'auto'
+        ? ` · ${escapeHtml(s.source_type.toUpperCase())}`
+        : '';
+      lines.push(`<b>[${s.id}]</b> ${escapeHtml(s.url)}\n<i>${badge}${detail}</i>`);
+    }
+    lines.push('', '<i>Hapus dengan <code>/delurl &lt;id&gt;</code> · Tambah dengan <code>/addurl &lt;url&gt;</code></i>');
+    return ctx.reply(lines.join('\n'), {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    });
+  };
+
+  const sendFiltersView = async (ctx) => {
+    const user = db.ensureUser(ctx.chat.id);
+    return ctx.reply(
+      [
+        '🎛️ <b>Filter & Preferensi</b>',
+        '',
+        `Include: ${user.include_keywords ? `<code>${escapeHtml(user.include_keywords)}</code>` : '<i>semua lolos</i>'}`,
+        `Exclude (judul): ${user.exclude_keywords ? `<code>${escapeHtml(user.exclude_keywords)}</code>` : '<i>tidak diatur</i>'}`,
+        `Preferensi AI: ${user.preferences ? `<blockquote>${escapeHtml(truncate(user.preferences, 600))}</blockquote>` : '<i>tidak diatur</i>'}`,
+        `Auto follow-up: <b>${user.followup_days > 0 ? `${user.followup_days} hari` : 'Nonaktif'}</b>`,
+        '',
+        '<code>/filterinclude qa, sdet, automation</code>',
+        '<code>/filterexclude intern, sales, designer</code>',
+        '<code>/prefs Visa sponsorship Europe, senior QA</code>',
+      ].join('\n'),
+      { parse_mode: 'HTML' }
+    );
+  };
+
+  const sendStatusView = async (ctx) => {
+    const user = db.ensureUser(ctx.chat.id);
+    const stats = db.getUserStats(ctx.chat.id);
+    const appCounts = db.getApplicationCountsByStatus(ctx.chat.id);
+    const funnelParts = [
+      appCounts.applied ? `📨 ${appCounts.applied}` : '',
+      appCounts.screening ? `📞 ${appCounts.screening}` : '',
+      appCounts.test ? `🧪 ${appCounts.test}` : '',
+      appCounts.interview ? `🗣️ ${appCounts.interview}` : '',
+      appCounts.offer ? `🎉 ${appCounts.offer}` : '',
+    ].filter(Boolean);
+
+    const lines = [
+      '📊 <b>Status Bot</b>',
+      '',
+      `${user.cv_text ? '✅' : '⬜'} CV: ${user.cv_text ? `<code>${escapeHtml(truncate(user.cv_filename || 'cv', 40))}</code>` : '<i>belum diupload</i>'}`,
+      `${stats.sourcesCount > 0 ? '✅' : '⬜'} Sumber: <b>${stats.sourcesCount}</b> URL`,
+      `${user.include_keywords ? '✅' : '⬜'} Filter keyword: ${user.include_keywords ? 'aktif' : '<i>opsional (/filterinclude)</i>'}`,
+      '',
+      `🎯 Threshold: <b>${user.match_threshold}/100</b> · ⏱️ Tiap <b>${config.checkIntervalMinutes}m</b>`,
+      `🔎 Dicek: <b>${stats.seenCount}</b> · 🔥 Cocok: <b>${stats.matchedCount}</b> · 📨 Lamaran: <b>${stats.applicationsCount ?? 0}</b>`,
+    ];
+    if (funnelParts.length > 0) {
+      lines.push(`Pipeline aktif: ${funnelParts.join('  ')}`);
+    }
+
+    return ctx.reply(lines.join('\n'), {
+      parse_mode: 'HTML',
+      reply_markup: buildMainMenuKeyboard(),
+    });
+  };
+
+  const runCheckFlow = async (ctx) => {
+    const user = db.ensureUser(ctx.chat.id);
+    if (!user.cv_text) {
+      return ctx.reply(
+        '❌ Upload CV kamu dulu ya (kirim file PDF/DOCX/TXT ke chat ini) sebelum mulai scan lowongan.'
+      );
+    }
+
+    const sources = db.listJobSources(ctx.chat.id);
+    if (sources.length === 0) {
+      return ctx.reply(
+        '❌ Belum ada URL lowongan yang terdaftar. Tambah dulu pakai <code>/addurl &lt;url&gt;</code>.',
+        { parse_mode: 'HTML' }
+      );
+    }
+
+    await sendChatActionSafe(ctx, 'typing');
+    const statusMsg = await ctx.reply(
+      `🔎 Mengecek <b>${sources.length}</b> sumber lowongan...`,
+      { parse_mode: 'HTML' }
+    );
+
+    const result = await checkUserJobs(ctx.chat.id, {
+      db,
+      matcher,
+      notify: notifyUser,
+      notifySourceError,
+      maxJobsPerSource: config.maxJobsPerSource,
+      maxFetchBytes: config.maxFetchBytes,
+    });
+
+    if (result.skipped && result.reason === 'already_running') {
+      return safeEditMessage(
+        ctx,
+        ctx.chat.id,
+        statusMsg.message_id,
+        '⏳ Pengecekan untuk akun kamu masih berjalan, tunggu sebentar ya.'
+      );
+    }
+
+    const lines = [
+      '✅ <b>Pengecekan selesai!</b>',
+      `• Sumber dicek: ${result.sourcesChecked}`,
+      `• Lowongan baru dianalisis: ${result.newJobsEvaluated}`,
+      `• Lowongan cocok (notif dikirim): ${result.matchesFound}`,
+    ];
+    if (result.filteredOutCount > 0) {
+      lines.push(`• Terfilter sebelum AI (hemat kuota): ${result.filteredOutCount}`);
+    }
+
+    if (result.quotaExhausted) {
+      lines.push(
+        '',
+        '⏸️ <b>Scan dihentikan sementara karena kuota harian Gemini habis.</b>\nCoba kurangi <code>MAX_JOBS_PER_SOURCE</code> atau naikkan <code>CHECK_INTERVAL_MINUTES</code> di <code>.env</code>.'
+      );
+    }
+
+    if (result.sourceErrors.length > 0) {
+      lines.push('', '⚠️ <b>Beberapa sumber gagal diakses:</b>');
+      for (const e of result.sourceErrors.slice(0, 5)) {
+        lines.push(`• ${escapeHtml(truncate(e.url, 150))}: ${escapeHtml(truncate(e.error, 250))}`);
+      }
+    }
+
+    if (result.notifyErrors?.length > 0) {
+      lines.push('', '⚠️ <b>Beberapa notifikasi gagal dikirim (akan dicoba ulang):</b>');
+      for (const e of result.notifyErrors.slice(0, 5)) {
+        lines.push(`• ${escapeHtml(truncate(e.title, 120))}: ${escapeHtml(truncate(e.error, 200))}`);
+      }
+    }
+
+    return safeEditMessage(ctx, ctx.chat.id, statusMsg.message_id, lines.join('\n'), {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+    });
+  };
+
   bot.start(async (ctx) => {
     db.ensureUser(ctx.chat.id);
     await ctx.reply(
       [
         '👋 <b>Halo! Aku Job Matcher Bot.</b>',
+        'Pantau halaman karir otomatis, cocokkan lowongan dengan CV pakai Gemini AI, dan kelola seluruh lamaranmu langsung di Telegram.',
         '',
-        'Aku bakal bantu pantau halaman karir / job board secara otomatis, membandingkan setiap lowongan baru dengan CV kamu pakai Gemini AI, dan langsung kirim notifikasi kalau ada yang cocok!',
-        '',
-        '<b>Cara Pakai Cepat:</b>',
-        '1️⃣ Upload file CV kamu langsung ke chat ini (format <b>PDF, DOCX, atau TXT</b>).',
-        '2️⃣ Daftarkan URL halaman karir / job board / RSS feed dengan perintah:',
-        '   <code>/addurl https://contoh.com/careers</code>',
-        '3️⃣ Cek langsung dengan <code>/check</code> — selanjutnya aku akan otomatis scan setiap ' +
-          `<b>${config.checkIntervalMinutes} menit</b>!`,
-        '',
-        'Ketik /help untuk lihat semua perintah.',
+        '<b>Mulai cepat:</b>',
+        '1. Kirim file CV kamu (<b>PDF / DOCX / TXT</b>)',
+        '2. Tambah URL: <code>/addurl https://contoh.com/careers</code>',
+        `3. Tap <b>Scan Lowongan</b> — auto-scan tiap <b>${config.checkIntervalMinutes} menit</b>`,
       ].join('\n'),
-      { parse_mode: 'HTML' }
+      { parse_mode: 'HTML', reply_markup: buildMainMenuKeyboard() }
     );
   });
 
@@ -131,6 +288,7 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
       const buffer = await downloadTelegramFile(ctx, doc.file_id, MAX_CV_BYTES);
       const cvText = await parseCvBuffer(buffer, filename, mimeType);
 
+      await sendChatActionSafe(ctx, 'typing');
       let cvSummary = '';
       try {
         cvSummary = await matcher.summarizeCv(cvText);
@@ -178,6 +336,7 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
 
     const statusMsg = await ctx.reply('⏳ Menyimpan & menganalisis CV kamu...');
     try {
+      await sendChatActionSafe(ctx, 'typing');
       let cvSummary = '';
       try {
         cvSummary = await matcher.summarizeCv(cleaned);
@@ -260,30 +419,7 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
     );
   });
 
-  bot.command('listurl', async (ctx) => {
-    const sources = db.listJobSources(ctx.chat.id);
-    if (sources.length === 0) {
-      return ctx.reply(
-        'ℹ️ Belum ada URL lowongan yang didaftarkan. Tambah dulu pakai <code>/addurl &lt;url&gt;</code>.',
-        { parse_mode: 'HTML' }
-      );
-    }
-
-    const lines = ['🌐 <b>Daftar Sumber Lowongan Kamu:</b>', ''];
-    for (const s of sources) {
-      const status = s.last_error
-        ? `⚠️ Error: ${escapeHtml(s.last_error.slice(0, 80))}`
-        : s.last_checked_at
-        ? `✅ Tipe: ${escapeHtml(s.source_type)}`
-        : '🕒 Belum pernah dicek';
-      lines.push(`<b>[${s.id}]</b> ${escapeHtml(s.url)}\n    └ ${status}`);
-    }
-    lines.push('', 'Hapus sumber dengan <code>/delurl &lt;id&gt;</code>.');
-    await ctx.reply(lines.join('\n'), {
-      parse_mode: 'HTML',
-      disable_web_page_preview: true,
-    });
-  });
+  bot.command('listurl', (ctx) => sendSourcesView(ctx));
 
   bot.command('delurl', async (ctx) => {
     const arg = ctx.message.text.replace(/^\/delurl(@\w+)?\s*/i, '').trim();
@@ -322,26 +458,7 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
     );
   });
 
-  bot.command('filters', async (ctx) => {
-    const user = db.ensureUser(ctx.chat.id);
-    await ctx.reply(
-      [
-        '🎛️ <b>Filter & Preferensi Pencarian</b>',
-        '',
-        `✅ <b>Include Keywords:</b> ${user.include_keywords ? `<code>${escapeHtml(user.include_keywords)}</code>` : '<i>(tidak diatur — semua lolos)</i>'}`,
-        `🚫 <b>Exclude Keywords (di judul):</b> ${user.exclude_keywords ? `<code>${escapeHtml(user.exclude_keywords)}</code>` : '<i>(tidak diatur)</i>'}`,
-        `🧭 <b>Preferensi AI:</b> ${user.preferences ? escapeHtml(truncate(user.preferences, 800)) : '<i>(tidak diatur)</i>'}`,
-        `⏰ <b>Auto Follow-up:</b> ${user.followup_days > 0 ? `Setiap ${user.followup_days} hari` : 'Nonaktif'}`,
-        '',
-        'Ubah dengan:',
-        '<code>/filterinclude qa, sdet, test, automation</code>',
-        '<code>/filterexclude intern, sales, designer</code>',
-        '<code>/prefs Visa sponsorship Europe/UK/Ireland, senior QA</code>',
-        '<code>/followupdays 7</code> <i>(kirim <code>-</code> untuk mengosongkan filter/prefs)</i>',
-      ].join('\n'),
-      { parse_mode: 'HTML' }
-    );
-  });
+  bot.command('filters', (ctx) => sendFiltersView(ctx));
 
   bot.command('filterinclude', async (ctx) => {
     const raw = ctx.message.text.replace(/^\/filterinclude(@\w+)?\s*/i, '').trim();
@@ -397,24 +514,7 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
     );
   });
 
-  bot.command('status', async (ctx) => {
-    const user = db.ensureUser(ctx.chat.id);
-    const stats = db.getUserStats(ctx.chat.id);
-    await ctx.reply(
-      [
-        '📊 <b>Status Job Matcher Bot</b>',
-        '',
-        `📄 <b>CV:</b> ${user.cv_text ? `✅ Tersimpan (${escapeHtml(user.cv_filename)})` : '❌ Belum diupload'}`,
-        `🌐 <b>URL Dipantau:</b> ${stats.sourcesCount} sumber`,
-        `🎯 <b>Threshold Notif:</b> ${user.match_threshold}/100`,
-        `⏱️ <b>Jadwal Auto-Check:</b> Setiap ${config.checkIntervalMinutes} menit`,
-        `🔎 <b>Total Lowongan Dicek:</b> ${stats.seenCount}`,
-        `🔥 <b>Total Lowongan Cocok:</b> ${stats.matchedCount}`,
-        `📨 <b>Total Lamaran Dicatat:</b> ${stats.applicationsCount ?? 0}`,
-      ].join('\n'),
-      { parse_mode: 'HTML' }
-    );
-  });
+  bot.command('status', (ctx) => sendStatusView(ctx));
 
   bot.command('resetseen', async (ctx) => {
     const count = db.resetSeenJobs(ctx.chat.id);
@@ -424,78 +524,23 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
     );
   });
 
-  bot.command('check', async (ctx) => {
-    const user = db.ensureUser(ctx.chat.id);
-    if (!user.cv_text) {
-      return ctx.reply(
-        '❌ Upload CV kamu dulu ya (kirim file PDF/DOCX/TXT ke chat ini) sebelum mulai scan lowongan.'
-      );
-    }
+  bot.command('check', (ctx) => runCheckFlow(ctx));
 
-    const sources = db.listJobSources(ctx.chat.id);
-    if (sources.length === 0) {
-      return ctx.reply(
-        '❌ Belum ada URL lowongan yang terdaftar. Tambah dulu pakai <code>/addurl &lt;url&gt;</code>.',
-        { parse_mode: 'HTML' }
-      );
-    }
-
-    const statusMsg = await ctx.reply(
-      `🔎 Sedang mengecek ${sources.length} sumber lowongan dan membandingkan dengan CV kamu...`
-    );
-
-    const result = await checkUserJobs(ctx.chat.id, {
-      db,
-      matcher,
-      notify: notifyUser,
-      notifySourceError,
-      maxJobsPerSource: config.maxJobsPerSource,
-      maxFetchBytes: config.maxFetchBytes,
-    });
-
-    if (result.skipped && result.reason === 'already_running') {
-      return safeEditMessage(
-        ctx,
-        ctx.chat.id,
-        statusMsg.message_id,
-        '⏳ Pengecekan untuk akun kamu masih berjalan, tunggu sebentar ya.'
-      );
-    }
-
-    const lines = [
-      '✅ <b>Pengecekan selesai!</b>',
-      `• Sumber dicek: ${result.sourcesChecked}`,
-      `• Lowongan baru dianalisis: ${result.newJobsEvaluated}`,
-      `• Lowongan cocok (notif dikirim): ${result.matchesFound}`,
-    ];
-    if (result.filteredOutCount > 0) {
-      lines.push(`• Terfilter sebelum AI (hemat kuota): ${result.filteredOutCount}`);
-    }
-
-    if (result.quotaExhausted) {
-      lines.push(
-        '',
-        '⏸️ <b>Scan dihentikan sementara karena kuota harian Gemini habis.</b>\nCoba kurangi <code>MAX_JOBS_PER_SOURCE</code> atau naikkan <code>CHECK_INTERVAL_MINUTES</code> di <code>.env</code>.'
-      );
-    }
-
-    if (result.sourceErrors.length > 0) {
-      lines.push('', '⚠️ <b>Beberapa sumber gagal diakses:</b>');
-      for (const e of result.sourceErrors.slice(0, 5)) {
-        lines.push(`• ${escapeHtml(truncate(e.url, 150))}: ${escapeHtml(truncate(e.error, 250))}`);
-      }
-    }
-
-    if (result.notifyErrors?.length > 0) {
-      lines.push('', '⚠️ <b>Beberapa notifikasi gagal dikirim (akan dicoba ulang):</b>');
-      for (const e of result.notifyErrors.slice(0, 5)) {
-        lines.push(`• ${escapeHtml(truncate(e.title, 120))}: ${escapeHtml(truncate(e.error, 200))}`);
-      }
-    }
-
-    await safeEditMessage(ctx, ctx.chat.id, statusMsg.message_id, lines.join('\n'), {
-      parse_mode: 'HTML',
-      disable_web_page_preview: true,
-    });
+  // Quick-navigation inline menu buttons
+  bot.action('nav:check', async (ctx) => {
+    await ctx.answerCbQuery();
+    await runCheckFlow(ctx);
+  });
+  bot.action('nav:sources', async (ctx) => {
+    await ctx.answerCbQuery();
+    await sendSourcesView(ctx);
+  });
+  bot.action('nav:filters', async (ctx) => {
+    await ctx.answerCbQuery();
+    await sendFiltersView(ctx);
+  });
+  bot.action('nav:status', async (ctx) => {
+    await ctx.answerCbQuery();
+    await sendStatusView(ctx);
   });
 }

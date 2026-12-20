@@ -58,9 +58,11 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
         `Preferensi AI: ${user.preferences ? `<blockquote>${escapeHtml(truncate(user.preferences, 600))}</blockquote>` : '<i>tidak diatur</i>'}`,
         `Auto follow-up: <b>${user.followup_days > 0 ? `${user.followup_days} hari` : 'Nonaktif'}</b>`,
         '',
+        '<i>Contoh ubah (kirim <code>-</code> untuk hapus):</i>',
         '<code>/filterinclude qa, sdet, automation</code>',
         '<code>/filterexclude intern, sales, designer</code>',
         '<code>/prefs Visa sponsorship Europe, senior QA</code>',
+        '<code>/followupdays 7</code>',
       ].join('\n'),
       { parse_mode: 'HTML' }
     );

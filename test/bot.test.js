@@ -569,7 +569,7 @@ test('BotDatabase applications: CRUD, idempotency on jobKey, filters, and surviv
   assert.match(formatApplicationDetail(updatedNote), /Final round Jumat/);
   assert.match(
     formatApplicationList(db.listApplications('321'), null, db.getApplicationCountsByStatus('321')),
-    /Senior QA Engineer/
+    /Lead QA Engineer/
   );
 
   // Delete application

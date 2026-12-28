@@ -11,7 +11,7 @@ Complete reference for environment variables, Telegram commands, inline callback
 | `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Gemini model ID used for extraction, matching, summaries, and cover letters. |
 | `GEMINI_MIN_DELAY_MS` | No | `4500` | Minimum delay (ms) between consecutive Gemini calls (`0` allowed). |
 | `GEMINI_MAX_RETRIES` | No | `2` | Retries for transient `429` / `503` Gemini errors (`0` allowed). |
-| `CHECK_INTERVAL_MINUTES` | No | `30` | Auto-scan interval in minutes (minimum `1`). |
+| `CHECK_INTERVAL_MINUTES` | No | `30` | Auto-scan interval in minutes (`1–10080`, max 7 days to prevent 32-bit timer overflow). |
 | `DEFAULT_MATCH_THRESHOLD` | No | `70` | Default score (`0–100`) assigned to newly created users (`0` allowed). Existing users update via `/threshold`. |
 | `DB_PATH` | No | `./data/bot.db` | SQLite database file path (or `:memory:` for tests). |
 | `MAX_JOBS_PER_SOURCE` | No | `15` | Max unseen jobs evaluated per source per cycle (minimum `1`). |
@@ -101,7 +101,7 @@ All payloads stay within Telegram's 64-byte `callback_data` limit.
 
 1. **RSS / Atom Feeds** (`rss-parser`) — detected by content-type or XML root (`<rss>`, `<feed>`, `<?xml`), excluding HTML/XHTML docs.
 2. **JSON Job APIs** — supports root arrays or object wrappers (`jobs`, `data`, `results`, `postings`, `positions`, `items`, `openings`). Handles nested `{ name }` objects for `company`/`location`.
-3. **HTML Career Pages** (`cheerio` + Gemini) — strips noise, preserves inline `http(s)` links, and extracts structured listings via Gemini JSON schema.
+3. **HTML Career Pages** (`htmlUtils.js` + Gemini) — single-pass linear `O(N)` HTML stripper/digest builder (no DOM tree), preserves inline `http(s)` links, and extracts structured listings via Gemini JSON schema.
 
 ---
 
@@ -127,7 +127,8 @@ When importing a `.csv` file:
 | `src/db/*` | `schema.js` (DDL, WAL, migrations, indexes), `users.js` (profile, prefs, backup schedule, stats), `sources.js` (sources & `seen_jobs`), `applications.js` (CRUD, dedup, batch, search), `reminders.js` (custom & follow-up reminders) |
 | `src/cvParser.js` | `parseCvBuffer(buffer, filename, mimeType)`, `normalizeText(text)` |
 | `src/csvUtils.js` | `serializeApplicationsCsv(apps)`, `parseCsvRecords(csvText)`, `parseBatchPipeLines(text)` |
-| `src/jobScraper.js` | `scrapeJobsFromSource(url, opts)`, `fetchJobDetailText(url, maxChars, maxBytes)`, `assertSafePublicUrl(url, opts)`, `isBlockedIp(ip)`, `isBlockedHostname(host)`, `stripHtml(html)`, `resolveUrl`, `resolveHttpUrl`, `normalizeUrlForCompare`, `buildJobKey`, `extractHtmlDigest`, `parseJsonJobs` |
+| `src/htmlUtils.js` | `stripHtml(html)`, `buildHtmlDigest(html, baseUrl, resolveHttpUrl, maxChars)` |
+| `src/jobScraper.js` | `scrapeJobsFromSource(url, opts)`, `fetchJobDetailText(url, maxChars, maxBytes)`, `assertSafePublicUrl(url, opts)`, `pinnedHttpRequest(url, ip, family, opts)`, `isBlockedIp(ip)`, `isBlockedHostname(host)`, `stripHtml(html)`, `resolveHttpUrl`, `normalizeUrlForCompare`, `buildJobKey`, `extractHtmlDigest`, `parseJsonJobs` |
 | `src/matcher.js` | `JobMatcher` (`summarizeCv`, `extractJobsFromPage`, `evaluateMatch`, `draftCoverLetter`), `GeminiQuotaExhaustedError`, `parseRetryDelayMs(err)` |
 | `src/monitor.js` | `checkUserJobs(chatId, deps)`, `runScheduledCheckAllUsers(deps)`, `checkDueReminders(deps)`, `checkDueBackups(deps)`, `matchesKeywordFilters(job, inc, exc)` |
 | `src/bot.js` | `createTelegramBot({ token, db, matcher, config })` (`notifyUser`, `notifySourceError`, `notifyReminder`, `sendWeeklyBackup`), plus re-exports of `BOT_COMMANDS`, `APPLICATION_STATUSES`, `EDITABLE_FIELDS`, `normalizeApplicationStatus`, `normalizeApplicationEditField`, `parseReminderDateTime`, `formatMatchNotification`, `formatApplicationDetail`, `formatApplicationList` |

@@ -1,7 +1,6 @@
 import { Markup } from 'telegraf';
 import {
   APPLICATION_STATUSES,
-  MAX_TELEGRAM_MSG_LEN,
   normalizeApplicationStatus,
 } from '../../constants.js';
 import {
@@ -10,6 +9,7 @@ import {
   escapeHtml,
   formatShortDate,
   isValidHttpUrl,
+  joinLinesWithinLimit,
   truncate,
 } from '../../formatters.js';
 import { editMessageIgnoreNotModified } from '../../helpers.js';
@@ -107,7 +107,7 @@ export function registerApplicationCrudHandlers(
         topApps.slice(i, i + 5).map((a) => Markup.button.callback(`#${a.id}`, `appview:${a.id}`))
       );
     }
-    await ctx.reply(lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN), {
+    await ctx.reply(joinLinesWithinLimit(lines), {
       parse_mode: 'HTML',
       disable_web_page_preview: true,
       reply_markup: Markup.inlineKeyboard(quickRows).reply_markup,

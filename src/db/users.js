@@ -92,6 +92,7 @@ export const userMethods = {
          WHERE u.auto_backup_enabled = 1
            AND (
              u.last_backup_at IS NULL
+             OR julianday(u.last_backup_at) IS NULL
              OR julianday(?) - julianday(u.last_backup_at) >= ?
            )
          GROUP BY u.chat_id

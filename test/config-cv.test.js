@@ -92,10 +92,12 @@ test('config: parses env defaults, zero values, clamping, allowedChatIds, and va
     assert.equal(modCustom.config.maxFetchBytes, 64 * 1024);
     assert.deepEqual([...modCustom.config.allowedChatIds], ['111', '222', '333']);
 
-    // 3. AUTO_BACKUP_DAYS=0 disables weekly backup explicitly
+    // 3. AUTO_BACKUP_DAYS=0 disables weekly backup explicitly & CHECK_INTERVAL_MINUTES clamps to 10080
     process.env.AUTO_BACKUP_DAYS = '0';
+    process.env.CHECK_INTERVAL_MINUTES = '999999';
     const modDisabledBackup = await import(`../src/config.js?case=nobackup-${Date.now()}`);
     assert.equal(modDisabledBackup.config.autoBackupDays, 0);
+    assert.equal(modDisabledBackup.config.checkIntervalMinutes, 10_080);
   } finally {
     for (const key of Object.keys(process.env)) {
       if (!(key in prevEnv)) delete process.env[key];
@@ -131,4 +133,20 @@ test('cvParser: extracts text from real PDF, real DOCX, MD, normalizes whitespac
   const longMd = Buffer.from(`# Resume\n${'QA '.repeat(12_000)}`);
   const mdText = await parseCvBuffer(longMd, 'resume.md', '');
   assert.equal(mdText.length, 25_000);
+
+  // DOCX zip bomb rejection via Central Directory uncompressed size check
+  const fakeBomb = Buffer.from(docxBuf);
+  const cdSig = Buffer.from([0x50, 0x4b, 0x01, 0x02]);
+  const cdPos = fakeBomb.indexOf(cdSig);
+  assert.ok(cdPos >= 0, 'Expected central directory header in DOCX');
+  fakeBomb.writeUInt32LE(50 * 1024 * 1024, cdPos + 24);
+  await assert.rejects(
+    () =>
+      parseCvBuffer(
+        fakeBomb,
+        'bomb.docx',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      ),
+    /dekompresi terlalu besar/
+  );
 });

@@ -29,7 +29,7 @@ flowchart LR
 - **Quota-Friendly AI Matching** — keyword pre-filters before Gemini, rate-limit pacing, retry/backoff on transient `429`/`503`, priority queue for interactive actions, and clean stop on daily quota exhaustion.
 - **Application Tracker** — one-tap **Mark Applied**, duplicate detection, paginated `/apps`, search, inline edit/status updates, delete confirmation, custom & auto follow-up reminders, formula-safe CSV import/export, and automatic weekly CSV backup to Telegram (`/autobackup`).
 - **On-Demand Cover Letters** — tap **Draft Cover Letter** on any match notification or tracked application.
-- **Hardened & Tested** — optional `ALLOWED_CHAT_IDS` allowlist, prompt-injection delimiters, broken source error alerts, `setMyCommands` autocomplete, **ESLint**, and **40 unit / integration / E2E tests**.
+- **Hardened & Tested** — optional `ALLOWED_CHAT_IDS` allowlist, IP-pinned SSRF protection, prompt-injection delimiters, broken source error alerts, `setMyCommands` autocomplete, **0 production `npm audit` vulnerabilities**, **ESLint**, and **42 unit / integration / E2E tests**.
 
 ## 🚀 Quick Start
 
@@ -65,7 +65,8 @@ job-matcher-bot/
 │   │   └── reminders.js      # Custom & auto follow-up reminder queries
 │   ├── cvParser.js           # PDF / DOCX / TXT / MD extraction
 │   ├── csvUtils.js           # Formula-safe RFC 4180 CSV & pipe batch parser
-│   ├── jobScraper.js         # SSRF-safe HTTP fetcher, RSS/JSON/HTML parser
+│   ├── htmlUtils.js          # Linear O(N) HTML stripper, entity decoder, and digest builder
+│   ├── jobScraper.js         # IP-pinned SSRF-safe HTTP fetcher, RSS/JSON/HTML parser
 │   ├── matcher.js            # Gemini AI client, priority queue, retry/backoff
 │   ├── monitor.js            # Job scan loop, pre-filter, error alerts, reminders, backups
 │   ├── bot.js                # Bot setup, allowlist middleware, notifiers, re-exports

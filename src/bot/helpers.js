@@ -4,10 +4,18 @@ import {
   MAX_TELEGRAM_MSG_LEN,
   normalizeApplicationStatus,
 } from './constants.js';
-import { isValidHttpUrl } from './formatters.js';
+import { escapeHtml, isValidHttpUrl, truncate } from './formatters.js';
 
 export function isClearToken(value) {
   return ['-', 'clear', 'hapus', 'kosong', 'none'].includes(String(value || '').trim().toLowerCase());
+}
+
+export function pruneExpiredPendingEdits(pendingEdits, nowMs = Date.now()) {
+  for (const [k, entry] of pendingEdits.entries()) {
+    if (entry?.expiresAt && nowMs > entry.expiresAt) {
+      pendingEdits.delete(k);
+    }
+  }
 }
 
 export function getPendingEdit(pendingEdits, key) {
@@ -94,12 +102,30 @@ export async function editMessageIgnoreNotModified(ctx, text, extra, logLabel = 
   }
 }
 
+function formatByteLimit(maxBytes) {
+  if (maxBytes >= 1024 * 1024) {
+    const mb = maxBytes / (1024 * 1024);
+    return `${Number.isInteger(mb) ? mb : mb.toFixed(1)} MB`;
+  }
+  return `${Math.round(maxBytes / 1024)} KB`;
+}
+
 export async function safeEditMessage(ctx, chatId, messageId, text, extra = {}) {
-  const safeText =
-    text.length > MAX_TELEGRAM_MSG_LEN ? `${text.slice(0, MAX_TELEGRAM_MSG_LEN - 1)}…` : text;
+  let safeText = String(text || '');
+  if (safeText.length > MAX_TELEGRAM_MSG_LEN) {
+    if (extra.parse_mode === 'HTML') {
+      // Avoid breaking HTML tags/entities if caller exceeded limit
+      safeText = escapeHtml(truncate(safeText.replace(/<[^>]+>/g, ''), Math.floor(MAX_TELEGRAM_MSG_LEN / 2)));
+    } else {
+      safeText = truncate(safeText, MAX_TELEGRAM_MSG_LEN);
+    }
+  }
   try {
     await ctx.telegram.editMessageText(chatId, messageId, undefined, safeText, extra);
   } catch (err) {
+    if (String(err.message).includes('not modified')) {
+      return;
+    }
     console.error('[Bot] Gagal edit pesan, mencoba reply baru:', err.message);
     try {
       await ctx.reply(safeText, extra);
@@ -113,20 +139,23 @@ export async function downloadTelegramFile(ctx, fileId, maxBytes = MAX_CV_BYTES,
   const fileLink = await ctx.telegram.getFileLink(fileId);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const limitLabel = formatByteLimit(maxBytes);
   try {
     const response = await fetch(fileLink.href, { signal: controller.signal });
     if (!response.ok) {
+      await response.body?.cancel?.().catch(() => {});
       throw new Error(`Gagal mengunduh file dari Telegram (HTTP ${response.status}).`);
     }
     const declaredLen = Number(response.headers?.get?.('content-length') || 0);
     if (declaredLen > maxBytes) {
-      throw new Error('Ukuran file terlalu besar (maksimal 10 MB).');
+      await response.body?.cancel?.().catch(() => {});
+      throw new Error(`Ukuran file terlalu besar (maksimal ${limitLabel}).`);
     }
 
     if (!response.body || typeof response.body.getReader !== 'function') {
       const buf = Buffer.from(await response.arrayBuffer());
       if (buf.byteLength > maxBytes) {
-        throw new Error('Ukuran file terlalu besar (maksimal 10 MB).');
+        throw new Error(`Ukuran file terlalu besar (maksimal ${limitLabel}).`);
       }
       return buf;
     }
@@ -140,7 +169,7 @@ export async function downloadTelegramFile(ctx, fileId, maxBytes = MAX_CV_BYTES,
       totalBytes += value.byteLength;
       if (totalBytes > maxBytes) {
         await reader.cancel().catch(() => {});
-        throw new Error('Ukuran file terlalu besar (maksimal 10 MB).');
+        throw new Error(`Ukuran file terlalu besar (maksimal ${limitLabel}).`);
       }
       chunks.push(Buffer.from(value));
     }

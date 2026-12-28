@@ -9,16 +9,19 @@ export function registerApplicationDataHandlers(bot, { db, tzOffset, config }) {
   const backupDays = config?.autoBackupDays ?? 7;
 
   bot.command('exportapps', async (ctx) => {
-    const apps = db.listApplications(ctx.chat.id, null, 10_000, 0);
-    if (apps.length === 0) {
+    const totalCount = db.countApplications(ctx.chat.id);
+    if (totalCount === 0) {
       return ctx.reply('ℹ️ Belum ada lamaran untuk di-export.');
     }
+    const apps = db.listApplications(ctx.chat.id, null, 50_000, 0);
     await sendChatActionSafe(ctx, 'upload_document');
     const csv = serializeApplicationsCsv(apps);
     const today = formatLocalDate(new Date().toISOString(), tzOffset);
+    const truncNote =
+      totalCount > apps.length ? ` (dibatasi ${apps.length} dari ${totalCount} total)` : '';
     await ctx.replyWithDocument(
       { source: Buffer.from(csv, 'utf8'), filename: `applications-${today}.csv` },
-      { caption: `📦 Backup ${apps.length} lamaran (${today}).` }
+      { caption: `📦 Backup ${apps.length} lamaran (${today})${truncNote}.` }
     );
   });
 

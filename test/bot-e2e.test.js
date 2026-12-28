@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import { Telegram } from 'telegraf';
 import { BotDatabase } from '../src/db.js';
 import { createTelegramBot } from '../src/bot.js';
-import { buildAppsListKeyboard, formatCompactDate } from '../src/bot/formatters.js';
+import {
+  buildAppsListKeyboard,
+  formatApplicationDetail,
+  formatApplicationList,
+  formatCompactDate,
+  formatMatchNotification,
+  truncate,
+} from '../src/bot/formatters.js';
 import { buildJobKey } from '../src/jobScraper.js';
 
 function createTestHarness({ allowedChatIds = new Set(), matcher = null } = {}) {
@@ -366,6 +373,16 @@ test('E2E Telegram: document uploads (oversized, CSV import, CV TXT) and notific
     });
     assert.match(h.lastText(), /terlalu besar/);
 
+    // Binary PDF with /importapps caption must be rejected instead of parsed as CSV
+    await h.sendDocument(30, {
+      file_name: 'resume.pdf',
+      mime_type: 'application/pdf',
+      file_size: 500,
+      caption: '/importapps',
+    });
+    assert.match(h.lastText(), /harus berupa/);
+    assert.equal(h.db.countApplications('30'), 0);
+
     // CSV document upload routes to batch importer
     globalThis.fetch = async () =>
       new Response('title,company,status\nQA Lead,Acme,interview\n', {
@@ -415,4 +432,51 @@ test('UI formatters: timezone-aware formatCompactDate and wrapped filter chips',
   assert.equal(chipRows[0].length, 4);
   assert.equal(chipRows[1].length, 2);
   assert.equal(chipRows[1][1].callback_data, 'appspage:rejected:1');
+
+  // Unicode surrogate-safe truncate (never leaves lone high surrogate)
+  const emojiTrunc = truncate('🔥🔥🔥🔥', 3);
+  assert.equal(emojiTrunc, '🔥🔥…');
+  for (let i = 0; i < emojiTrunc.length; i += 1) {
+    const code = emojiTrunc.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = emojiTrunc.charCodeAt(i + 1);
+      assert.ok(next >= 0xdc00 && next <= 0xdfff, 'Unexpected lone high surrogate');
+    }
+  }
+
+  // Adversarial HTML-escaped inputs must stay <= 4000 chars with balanced HTML tags
+  const bad = '<>&"'.repeat(400);
+  const matchMsg = formatMatchNotification(
+    { title: bad, company: bad, location: bad },
+    { score: 90, summary: bad, matchingPoints: [bad, bad, bad], missingSkills: [bad, bad, bad] },
+    { label: bad }
+  );
+  assert.ok(matchMsg.length <= 4000);
+  assert.equal((matchMsg.match(/<blockquote>/g) || []).length, (matchMsg.match(/<\/blockquote>/g) || []).length);
+  assert.equal((matchMsg.match(/<b>/g) || []).length, (matchMsg.match(/<\/b>/g) || []).length);
+
+  const appMsg = formatApplicationDetail({
+    id: 1,
+    title: bad,
+    company: bad,
+    location: bad,
+    status: 'applied',
+    notes: bad,
+    applied_at: '2026-01-01',
+    updated_at: '2026-01-01',
+  });
+  assert.ok(appMsg.length <= 4000);
+  assert.equal((appMsg.match(/<blockquote>/g) || []).length, (appMsg.match(/<\/blockquote>/g) || []).length);
+
+  const listApps = Array.from({ length: 10 }, (_, idx) => ({
+    id: idx + 1,
+    title: bad,
+    company: bad,
+    status: 'interview',
+    updated_at: '2026-12-01',
+  }));
+  const listMsg = formatApplicationList(listApps, null, { interview: 10 }, { page: 1, totalPages: 2, totalCount: 15 });
+  assert.ok(listMsg.length <= 4000);
+  assert.equal((listMsg.match(/<b>/g) || []).length, (listMsg.match(/<\/b>/g) || []).length);
+  assert.equal((listMsg.match(/<i>/g) || []).length, (listMsg.match(/<\/i>/g) || []).length);
 });

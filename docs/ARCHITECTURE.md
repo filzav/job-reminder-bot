@@ -203,10 +203,10 @@ erDiagram
 ## 5. Security & Reliability Design
 
 - **Access Control:** Optional `ALLOWED_CHAT_IDS` middleware in `src/bot.js` rejects unauthorized messages and callbacks before hitting any handler.
-- **SSRF Protection:** `assertSafePublicUrl()` in `src/jobScraper.js` blocks private/loopback/link-local/metadata IPs (IPv4 & IPv6, including `::ffff:` mapped), resolves DNS, and validates every manual redirect hop (max 5 redirects).
-- **Resource Limits:** Streaming byte caps protect the 1 GB `e2-micro` VM both when scraping external URLs (`MAX_FETCH_BYTES`, default 3 MB) and downloading Telegram uploads (10 MB max).
-- **Prompt Injection Defense:** External web/job text and CV text are wrapped in `<untrusted_external_data>` / `<untrusted_cv_data>` delimiters instructing Gemini to treat them strictly as data.
-- **CSV Formula Injection Defense:** `serializeApplicationsCsv()` neutralizes cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with a leading `'` (automatically reversed on re-import).
-- **Gemini Priority Queue:** Interactive requests (`summarizeCv`, `draftCoverLetter`) preempt background `/check` evaluations while preserving the global `GEMINI_MIN_DELAY_MS` spacing.
+- **SSRF Protection:** `assertSafePublicUrl()` and `pinnedHttpRequest()` in `src/jobScraper.js` block private/loopback/link-local/metadata/CGNAT/RFC 2544/NAT64/Teredo/6to4/hex IPv4-mapped IPv6 addresses, strip trailing hostname dots, validate every manual redirect hop (max 5), and pin the validated IP on outbound HTTP(S) sockets to prevent DNS rebinding (TOCTOU).
+- **Resource Limits:** Streaming byte caps (both compressed & decompressed) protect the 1 GB `e2-micro` VM on external scrapes (`MAX_FETCH_BYTES`, default 3 MB), Telegram downloads (10 MB max), DOCX archive decompression (25 MB uncompressed cap + 15 s parser timeout), CSV imports (5,000 rows max), and linear `O(N)` HTML parsing in `src/htmlUtils.js` (zero DOM-tree DoS exposure).
+- **Prompt Injection Defense:** External web/job text and CV text are wrapped in `<untrusted_external_data>` / `<untrusted_cv_data>` delimiters with closing-tag neutralization so untrusted input cannot break out of prompt boundaries.
+- **CSV Formula Injection Defense:** `serializeApplicationsCsv()` neutralizes cells starting with optional whitespace + `=`, `+`, `-`, `@`, `\t`, or `\r` with a leading `'` (automatically reversed on re-import).
+- **Gemini Priority Queue:** Interactive requests (`summarizeCv`, `draftCoverLetter`) preempt background `/check` evaluations while preserving `GEMINI_MIN_DELAY_MS` spacing, a 60 s per-request timeout (preventing queue deadlock), max queue depth, and per-chat cover-letter deduplication.
 - **Concurrency & Shutdown:** Overlap locks guard `checkUserJobs()` (per user), `checkDueReminders()`, `checkDueBackups()`, and `runAutoCheck()`; `SIGINT`/`SIGTERM` wait up to 5 seconds for in-flight work before closing SQLite.
 - **PDF Parsing Compatibility:** `src/cvParser.js` copies PDF input to a standalone `Uint8Array` (`byteOffset = 0`) to avoid `pdf-parse` / PDF.js v1.10 `bad XRef entry` errors on pooled Node 22 `Buffer` slices.

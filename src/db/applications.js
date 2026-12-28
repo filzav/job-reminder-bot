@@ -25,20 +25,35 @@ export const applicationMethods = {
     const normTitle = normalizeTextForCompare(title);
     const normCompany = normalizeTextForCompare(company);
 
+    // Fast SQL check for exact case-insensitive title+company before scanning URLs in JS
+    if (normTitle) {
+      const byPair = this.db
+        .prepare(
+          `SELECT * FROM applications
+           WHERE chat_id = ?
+             AND LOWER(TRIM(title)) = ?
+             AND LOWER(TRIM(company)) = ?
+           ORDER BY id ASC
+           LIMIT 1`
+        )
+        .get(id, normTitle, normCompany);
+      if (byPair) return byPair;
+    }
+
     const rows = this.db
-      .prepare(`SELECT * FROM applications WHERE chat_id = ? ORDER BY id ASC`)
+      .prepare(`SELECT id, title, company, url FROM applications WHERE chat_id = ? ORDER BY id ASC`)
       .all(id);
 
     for (const row of rows) {
       if (normUrl && row.url && normalizeUrlForCompare(row.url) === normUrl) {
-        return row;
+        return this.getApplicationById(id, row.id);
       }
       if (
         normTitle &&
         normalizeTextForCompare(row.title) === normTitle &&
         normalizeTextForCompare(row.company) === normCompany
       ) {
-        return row;
+        return this.getApplicationById(id, row.id);
       }
     }
 
@@ -60,12 +75,16 @@ export const applicationMethods = {
       updatedAt = null,
     }
   ) {
+    const cleanTitle = String(title || '').trim();
+    if (!cleanTitle) {
+      throw new Error('Judul posisi tidak boleh kosong.');
+    }
     this.ensureUser(chatId);
     const id = String(chatId);
     const cleanUrl = String(url || '').trim().replace(/#.*$/, '');
     const existing = this.findDuplicateApplication(id, {
       jobKey,
-      title,
+      title: cleanTitle,
       company,
       url: cleanUrl,
     });
@@ -85,7 +104,7 @@ export const applicationMethods = {
       .run(
         id,
         jobKey,
-        String(title || '').trim(),
+        cleanTitle,
         String(company || '').trim(),
         String(location || '').trim(),
         cleanUrl,
@@ -298,10 +317,20 @@ export const applicationMethods = {
       updates.notes !== undefined ? String(updates.notes).trim() : existing.notes;
     const nextStatus =
       updates.status !== undefined
-        ? String(updates.status).trim().toLowerCase()
+        ? String(updates.status).trim().toLowerCase() || existing.status
         : existing.status;
-    const nextScore =
-      updates.matchScore !== undefined ? updates.matchScore : existing.match_score;
+    let nextScore = existing.match_score;
+    if (updates.matchScore !== undefined) {
+      if (updates.matchScore === null || updates.matchScore === '') {
+        nextScore = null;
+      } else {
+        const parsedScore = Number(updates.matchScore);
+        if (Number.isNaN(parsedScore)) {
+          throw new Error('Skor kecocokan harus berupa angka 0–100.');
+        }
+        nextScore = Math.min(100, Math.max(0, Math.round(parsedScore)));
+      }
+    }
     const resetFollowup = existing.status !== 'applied' && nextStatus === 'applied';
     const nextFollowupRemindedAt = resetFollowup ? null : existing.followup_reminded_at;
 

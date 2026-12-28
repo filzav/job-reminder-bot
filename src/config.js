@@ -20,7 +20,8 @@ export const config = {
   geminiModel: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
   geminiMinDelayMs: Math.max(0, parseIntWithDefault(process.env.GEMINI_MIN_DELAY_MS, 4500)),
   geminiMaxRetries: Math.max(0, parseIntWithDefault(process.env.GEMINI_MAX_RETRIES, 2)),
-  checkIntervalMinutes: Math.max(1, parseIntWithDefault(process.env.CHECK_INTERVAL_MINUTES, 30)),
+  // Cap at 7 days (10,080 min) to prevent 32-bit signed int overflow in Node setInterval()
+  checkIntervalMinutes: Math.min(10_080, Math.max(1, parseIntWithDefault(process.env.CHECK_INTERVAL_MINUTES, 30))),
   defaultMatchThreshold: Math.min(100, Math.max(0, parseIntWithDefault(process.env.DEFAULT_MATCH_THRESHOLD, 70))),
   dbPath: process.env.DB_PATH || './data/bot.db',
   maxJobsPerSource: Math.max(1, parseIntWithDefault(process.env.MAX_JOBS_PER_SOURCE, 15)),

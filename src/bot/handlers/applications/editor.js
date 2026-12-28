@@ -15,6 +15,7 @@ import {
   applyApplicationFieldEdit,
   editMessageIgnoreNotModified,
   getPendingEdit,
+  pruneExpiredPendingEdits,
 } from '../../helpers.js';
 
 export function registerApplicationEditorHandlers(bot, { db, pendingEdits, detail }) {
@@ -204,6 +205,7 @@ export function registerApplicationEditorHandlers(bot, { db, pendingEdits, detai
       return ctx.answerCbQuery('Lamaran tidak ditemukan atau sudah dihapus.', { show_alert: true });
     }
     const meta = EDITABLE_FIELDS[field];
+    pruneExpiredPendingEdits(pendingEdits);
     pendingEdits.set(String(ctx.chat.id), {
       appId,
       field,

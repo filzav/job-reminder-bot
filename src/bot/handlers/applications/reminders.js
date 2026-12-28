@@ -3,6 +3,7 @@ import {
   escapeHtml,
   formatLocalDateTime,
   getTimezoneLabel,
+  joinLinesWithinLimit,
   parseReminderDateTime,
   truncate,
 } from '../../formatters.js';
@@ -29,7 +30,7 @@ export function registerApplicationReminderHandlers(bot, { db, detail, tzOffset 
         );
       }
     }
-    return ctx.reply(lines.join('\n'), { parse_mode: 'HTML' });
+    return ctx.reply(joinLinesWithinLimit(lines), { parse_mode: 'HTML' });
   };
 
   bot.command('remindapp', async (ctx) => {
@@ -74,8 +75,12 @@ export function registerApplicationReminderHandlers(bot, { db, detail, tzOffset 
     if (!updated) {
       return ctx.reply(`❌ Lamaran ID <code>${appId}</code> tidak ditemukan.`, { parse_mode: 'HTML' });
     }
+    const pastNote =
+      Date.parse(iso) <= Date.now()
+        ? '\n<i>⚠️ Waktu ini sudah lewat — pengingat akan segera dikirim pada siklus berikutnya.</i>'
+        : '';
     await ctx.reply(
-      `⏰ <b>Pengingat diset untuk Lamaran #${updated.id}!</b>\nWaktu: ${escapeHtml(formatLocalDateTime(updated.reminder_at, tzOffset))}\n\n${detail(updated)}`,
+      `⏰ <b>Pengingat diset untuk Lamaran #${updated.id}!</b>\nWaktu: ${escapeHtml(formatLocalDateTime(updated.reminder_at, tzOffset))}${pastNote}\n\n${detail(updated)}`,
       {
         parse_mode: 'HTML',
         disable_web_page_preview: true,

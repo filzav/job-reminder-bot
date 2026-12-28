@@ -15,7 +15,48 @@ export function escapeHtml(str) {
 
 export function truncate(str, maxLen) {
   const s = String(str || '');
-  return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+  if (maxLen <= 0) return '';
+  if (s.length <= maxLen) return s;
+  // Split by Unicode code points so surrogate pairs (emoji) are never sliced in half
+  const chars = Array.from(s);
+  if (chars.length <= maxLen) return s;
+  return `${chars.slice(0, Math.max(0, maxLen - 1)).join('')}…`;
+}
+
+function escapeHtmlBounded(str, maxChars, maxHtmlLen = maxChars * 2) {
+  let limit = maxChars;
+  let escaped = escapeHtml(truncate(str, limit));
+  while (escaped.length > maxHtmlLen && limit > 4) {
+    limit = Math.max(4, Math.floor((limit * maxHtmlLen) / escaped.length) - 1);
+    escaped = escapeHtml(truncate(str, limit));
+  }
+  return escaped;
+}
+
+export function joinLinesWithinLimit(lines, maxLen = MAX_TELEGRAM_MSG_LEN) {
+  const suffix = '\n<i>… (sebagian dipotong karena batas panjang Telegram)</i>';
+  const out = [];
+  let len = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = String(lines[i] ?? '');
+    const sep = out.length > 0 ? 1 : 0;
+    const isLast = i === lines.length - 1;
+    const reserve = isLast ? 0 : suffix.length;
+    if (len + sep + line.length + reserve > maxLen) {
+      if (out.length === 0) {
+        // Fallback: single line itself exceeds maxLen -> strip tags before truncating safely
+        const plain = line.replace(/<[^>]+>/g, '');
+        return escapeHtml(truncate(plain, Math.floor(maxLen / 2)));
+      }
+      out.push(suffix.slice(1));
+      break;
+    }
+    out.push(line);
+    len += sep + line.length;
+  }
+
+  return out.join('\n');
 }
 
 export function isValidHttpUrl(rawUrl) {
@@ -112,7 +153,7 @@ export function formatCompactDate(iso, offsetHours = 7, nowMs = Date.now()) {
   return `${local.getUTCDate()} ${MONTH_SHORT_ID[local.getUTCMonth()]} ${local.getUTCFullYear()}`;
 }
 
-export function formatScoreBar(score, segments = 5) {
+function formatScoreBar(score, segments = 5) {
   const clamped = Math.min(100, Math.max(0, Number(score) || 0));
   const filled = Math.round((clamped / 100) * segments);
   return `${'▰'.repeat(filled)}${'▱'.repeat(segments - filled)}`;
@@ -137,47 +178,47 @@ export function formatMatchNotification(job, evaluation, source) {
   const scoreEmoji = evaluation.score >= 85 ? '🔥' : '✅';
   const bar = formatScoreBar(evaluation.score);
   const metaParts = [];
-  if (job.company) metaParts.push(escapeHtml(truncate(job.company, 100)));
-  if (job.location) metaParts.push(escapeHtml(truncate(job.location, 80)));
+  if (job.company) metaParts.push(escapeHtmlBounded(job.company, 100, 180));
+  if (job.location) metaParts.push(escapeHtmlBounded(job.location, 80, 140));
 
   const lines = [
-    `${scoreEmoji} <b>${escapeHtml(truncate(job.title, 200))}</b>`,
+    `${scoreEmoji} <b>${escapeHtmlBounded(job.title, 200, 320)}</b>`,
     metaParts.length > 0 ? metaParts.join(' · ') : '',
-    `<code>${bar}</code> <b>${evaluation.score}/100</b>${source?.label ? ` · ${escapeHtml(truncate(source.label, 80))}` : ''}`,
+    `<code>${bar}</code> <b>${evaluation.score}/100</b>${source?.label ? ` · ${escapeHtmlBounded(source.label, 80, 140)}` : ''}`,
   ].filter(Boolean);
 
   if (evaluation.summary) {
-    lines.push('', `<blockquote>${escapeHtml(truncate(evaluation.summary, 1100))}</blockquote>`);
+    lines.push('', `<blockquote>${escapeHtmlBounded(evaluation.summary, 1100, 1400)}</blockquote>`);
   }
 
   if (evaluation.matchingPoints?.length > 0) {
     lines.push('', '<b>Cocok dengan CV:</b>');
     for (const point of evaluation.matchingPoints.slice(0, 3)) {
-      lines.push(`• ${escapeHtml(truncate(point, 350))}`);
+      lines.push(`• ${escapeHtmlBounded(point, 350, 450)}`);
     }
   }
 
   if (evaluation.missingSkills?.length > 0) {
     lines.push('', '<b>Perlu diperhatikan:</b>');
     for (const skill of evaluation.missingSkills.slice(0, 3)) {
-      lines.push(`• ${escapeHtml(truncate(skill, 350))}`);
+      lines.push(`• ${escapeHtmlBounded(skill, 350, 450)}`);
     }
   }
 
-  return lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN);
+  return joinLinesWithinLimit(lines, MAX_TELEGRAM_MSG_LEN);
 }
 
 export function formatApplicationDetail(app, offsetHours = 7) {
   const meta = APPLICATION_STATUSES[app.status] || { label: app.status, emoji: '📌' };
   const subtitle = [
-    app.company ? escapeHtml(truncate(app.company, 120)) : '',
-    app.location ? escapeHtml(truncate(app.location, 100)) : '',
+    app.company ? escapeHtmlBounded(app.company, 120, 200) : '',
+    app.location ? escapeHtmlBounded(app.location, 100, 180) : '',
   ]
     .filter(Boolean)
     .join(' · ');
 
   const lines = [
-    `${meta.emoji} <b>#${app.id} · ${escapeHtml(truncate(app.title, 200))}</b>`,
+    `${meta.emoji} <b>#${app.id} · ${escapeHtmlBounded(app.title, 200, 320)}</b>`,
   ];
   if (subtitle) lines.push(subtitle);
 
@@ -193,13 +234,13 @@ export function formatApplicationDetail(app, offsetHours = 7) {
   lines.push('', ...infoLines);
 
   if (app.reminder_at && !app.reminder_sent) {
-    const note = app.reminder_note ? ` — ${escapeHtml(truncate(app.reminder_note, 150))}` : '';
+    const note = app.reminder_note ? ` — ${escapeHtmlBounded(app.reminder_note, 150, 250)}` : '';
     lines.push(`⏰ Pengingat: <b>${escapeHtml(formatLocalDateTime(app.reminder_at, offsetHours))}</b>${note}`);
   }
   if (app.notes) {
-    lines.push('', `<blockquote>${escapeHtml(truncate(app.notes, 1000))}</blockquote>`);
+    lines.push('', `<blockquote>${escapeHtmlBounded(app.notes, 1000, 1400)}</blockquote>`);
   }
-  return lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN);
+  return joinLinesWithinLimit(lines, MAX_TELEGRAM_MSG_LEN);
 }
 
 export function formatApplicationList(
@@ -237,14 +278,14 @@ export function formatApplicationList(
 
   for (const app of apps) {
     const meta = APPLICATION_STATUSES[app.status] || { label: app.status, emoji: '📌' };
-    const companyText = app.company ? ` — ${escapeHtml(truncate(app.company, 50))}` : '';
+    const companyText = app.company ? ` — ${escapeHtmlBounded(app.company, 50, 90)}` : '';
     const remBadge = app.reminder_at && !app.reminder_sent ? ' ⏰' : '';
     lines.push(
-      `<b>[${app.id}]</b> ${meta.emoji} ${escapeHtml(truncate(app.title, 70))}${companyText}${remBadge}\n<i>${escapeHtml(meta.label)} · ${escapeHtml(formatCompactDate(app.updated_at, offsetHours))}</i>`
+      `<b>[${app.id}]</b> ${meta.emoji} ${escapeHtmlBounded(app.title, 70, 120)}${companyText}${remBadge}\n<i>${escapeHtml(meta.label)} · ${escapeHtml(formatCompactDate(app.updated_at, offsetHours))}</i>`
     );
   }
 
-  return lines.join('\n').slice(0, MAX_TELEGRAM_MSG_LEN);
+  return joinLinesWithinLimit(lines, MAX_TELEGRAM_MSG_LEN);
 }
 
 export function buildMainMenuKeyboard() {

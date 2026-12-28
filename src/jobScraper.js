@@ -1,26 +1,27 @@
 import crypto from 'node:crypto';
 import dns from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
-import * as cheerio from 'cheerio';
+import zlib from 'node:zlib';
 import Parser from 'rss-parser';
+import { buildHtmlDigest, stripHtml } from './htmlUtils.js';
+
+export { stripHtml };
 
 const DEFAULT_MAX_FETCH_BYTES = 3 * 1024 * 1024;
 const MAX_REDIRECTS = 5;
 const MAX_STRUCTURED_CANDIDATES = 100;
+const NATIVE_FETCH = globalThis.fetch;
 
-const rssParser = new Parser({
-  timeout: 20_000,
-  headers: {
-    'User-Agent': 'JobMatcherBot/1.0 (+https://t.me)',
-    Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml, */*',
-  },
-});
+const rssParser = new Parser();
 
 const FETCH_HEADERS = {
   'User-Agent':
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
   Accept: 'text/html,application/xhtml+xml,application/xml,application/json;q=0.9,*/*;q=0.8',
   'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+  'Accept-Encoding': 'gzip, deflate, br',
 };
 
 function isPrivateIpv4(ip) {
@@ -28,37 +29,122 @@ function isPrivateIpv4(ip) {
   if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
     return true;
   }
-  const [a, b] = parts;
+  const [a, b, c] = parts;
   if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  if (a === 169 && b === 254) return true; // Link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
-  if (a === 192 && b === 168) return true; // RFC1918
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT (RFC 6598)
+  if (a === 169 && b === 254) return true; // Link-local & cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC 1918
+  if (a === 192 && b === 0 && c === 0) return true; // IETF protocol assignments (192.0.0.0/24)
+  if (a === 192 && b === 0 && c === 2) return true; // TEST-NET-1
+  if (a === 192 && b === 168) return true; // RFC 1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // Benchmarking (198.18.0.0/15)
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
   if (a >= 224) return true; // Multicast & reserved
   return false;
 }
 
+function parseIpv6Hextets(raw) {
+  // Strip optional zone ID (e.g. fe80::1%eth0)
+  const clean = raw.split('%')[0].toLowerCase();
+  const halves = clean.split('::');
+  if (halves.length > 2) return null;
+
+  const parseSide = (part) => {
+    if (!part) return [];
+    const tokens = part.split(':');
+    const out = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok.includes('.')) {
+        if (i !== tokens.length - 1) return null;
+        const octets = tok.split('.').map(Number);
+        if (octets.length !== 4 || octets.some((n) => Number.isNaN(n) || n < 0 || n > 255)) {
+          return null;
+        }
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  const left = parseSide(halves[0]);
+  if (!left) return null;
+
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+
+  const right = parseSide(halves[1]);
+  if (!right) return null;
+
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
+function ipv4FromHextets(hi, lo) {
+  return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+}
+
 export function isBlockedIp(address) {
-  const raw = String(address || '').trim().toLowerCase();
+  const raw = String(address || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!raw) return true;
-  const ipVersion = net.isIP(raw);
+  const withoutZone = raw.split('%')[0];
+  const ipVersion = net.isIP(withoutZone);
   if (ipVersion === 4) {
-    return isPrivateIpv4(raw);
+    return isPrivateIpv4(withoutZone);
   }
   if (ipVersion === 6) {
-    if (raw === '::' || raw === '::1') return true;
-    const v4Mapped = raw.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-    if (v4Mapped) return isPrivateIpv4(v4Mapped[1]);
-    if (/^f[cd][0-9a-f]{2}:/i.test(raw)) return true; // Unique local fc00::/7
-    if (/^fe[89ab][0-9a-f]:/i.test(raw)) return true; // Link-local fe80::/10
-    if (/^ff[0-9a-f]{2}:/i.test(raw)) return true; // Multicast
+    const h = parseIpv6Hextets(withoutZone);
+    if (!h) return true;
+
+    const allZeroPrefix6 = h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0;
+    // Unspecified :: and loopback ::1 and deprecated IPv4-compatible ::/96
+    if (allZeroPrefix6 && h[5] === 0) return true;
+    // IPv4-mapped IPv6 ::ffff:0:0/96 (both dotted and hex forms e.g. ::ffff:7f00:1 / ::ffff:a9fe:a9fe)
+    if (allZeroPrefix6 && h[5] === 0xffff) {
+      return isPrivateIpv4(ipv4FromHextets(h[6], h[7]));
+    }
+    // IPv4-translated ::ffff:0:0:0/96
+    if (h[0] === 0 && h[1] === 0 && h[2] === 0 && h[3] === 0 && h[4] === 0xffff && h[5] === 0) {
+      return isPrivateIpv4(ipv4FromHextets(h[6], h[7]));
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+    if (h[0] === 0x0064 && h[1] === 0xff9b) {
+      if (h[2] === 1) return true;
+      if (h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) {
+        return isPrivateIpv4(ipv4FromHextets(h[6], h[7]));
+      }
+    }
+    // Discard-only 100::/64
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) return true;
+    // Teredo 2001::/32 and Documentation 2001:db8::/32
+    if (h[0] === 0x2001 && (h[1] === 0x0000 || h[1] === 0x0db8)) return true;
+    // 6to4 2002::/16 (embeds IPv4 in h[1], h[2])
+    if (h[0] === 0x2002) {
+      return isPrivateIpv4(ipv4FromHextets(h[1], h[2]));
+    }
+    // Unique local fc00::/7
+    if ((h[0] & 0xfe00) === 0xfc00) return true;
+    // Link-local fe80::/10 and deprecated site-local fec0::/10
+    if ((h[0] & 0xffc0) === 0xfe80 || (h[0] & 0xffc0) === 0xfec0) return true;
+    // Multicast ff00::/8
+    if ((h[0] & 0xff00) === 0xff00) return true;
     return false;
   }
   return true;
 }
 
 export function isBlockedHostname(hostname) {
-  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  const host = String(hostname || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
   if (!host) return true;
   if (
     host === 'localhost' ||
@@ -70,13 +156,13 @@ export function isBlockedHostname(hostname) {
   ) {
     return true;
   }
-  if (net.isIP(host)) {
+  if (net.isIP(host.split('%')[0])) {
     return isBlockedIp(host);
   }
   return false;
 }
 
-export async function assertSafePublicUrl(rawUrl, { lookup = dns.lookup } = {}) {
+async function resolveAndValidatePublicUrl(rawUrl, { lookup = dns.lookup } = {}) {
   let parsed;
   try {
     parsed = new URL(String(rawUrl || '').trim());
@@ -93,40 +179,40 @@ export async function assertSafePublicUrl(rawUrl, { lookup = dns.lookup } = {}) 
     throw new Error('URL internal/lokal tidak diizinkan demi keamanan.');
   }
 
-  if (!net.isIP(host)) {
-    let records;
-    try {
-      records = await lookup(host, { all: true, verbatim: true });
-    } catch {
-      throw new Error(`Hostname "${host}" tidak dapat di-resolve.`);
-    }
-    if (!Array.isArray(records) || records.length === 0) {
-      throw new Error(`Hostname "${host}" tidak memiliki alamat IP.`);
-    }
-    for (const rec of records) {
-      if (isBlockedIp(rec.address)) {
-        throw new Error('URL mengarah ke alamat IP internal/privat yang tidak diizinkan.');
-      }
+  const ipFamily = net.isIP(host.split('%')[0]);
+  if (ipFamily) {
+    return { url: parsed.toString(), address: host, family: ipFamily };
+  }
+
+  let records;
+  try {
+    records = await lookup(host, { all: true, verbatim: true });
+  } catch {
+    throw new Error(`Hostname "${host}" tidak dapat di-resolve.`);
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new Error(`Hostname "${host}" tidak memiliki alamat IP.`);
+  }
+  for (const rec of records) {
+    if (isBlockedIp(rec.address)) {
+      throw new Error('URL mengarah ke alamat IP internal/privat yang tidak diizinkan.');
     }
   }
 
-  return parsed.toString();
+  const primary = records[0];
+  return {
+    url: parsed.toString(),
+    address: primary.address,
+    family: primary.family || net.isIP(primary.address),
+  };
 }
 
-export function stripHtml(html) {
-  if (!html) return '';
-  const $ = cheerio.load(String(html));
-  $('script, style, noscript, svg').remove();
-  // Insert spaces around block/break elements so adjacent paragraphs do not merge ("HelloWorld")
-  $('br, p, div, li, tr, td, th, h1, h2, h3, h4, h5, h6, section, article, blockquote, dd, dt').each(
-    (_, el) => {
-      $(el).prepend(' ').append(' ');
-    }
-  );
-  return $.text().replace(/\s+/g, ' ').trim();
+export async function assertSafePublicUrl(rawUrl, options = {}) {
+  const { url } = await resolveAndValidatePublicUrl(rawUrl, options);
+  return url;
 }
 
-export function resolveUrl(href, baseUrl) {
+function resolveUrl(href, baseUrl) {
   if (!href || typeof href !== 'string') return '';
   try {
     return new URL(href.trim(), baseUrl).toString();
@@ -173,37 +259,26 @@ export function buildJobKey(sourceUrl, job, finalUrl = '') {
 }
 
 export function extractHtmlDigest(html, baseUrl, maxChars = 18_000) {
-  const $ = cheerio.load(html);
-  $('script, style, noscript, svg, iframe, img, header, footer').remove();
-
-  // Preserve hrefs inline next to anchor text so the LLM can capture job URLs accurately
-  $('a[href]').each((_, el) => {
-    const $el = $(el);
-    const text = $el.text().replace(/\s+/g, ' ').trim();
-    const href = resolveHttpUrl($el.attr('href'), baseUrl);
-    if (text && href) {
-      $el.text(`${text} (${href})`);
-    }
-  });
-
-  const title = $('title').text().trim();
-  const bodyText = $('body')
-    .text()
-    .replace(/\r\n/g, '\n')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-
-  const digest = `Page Title: ${title}\nPage URL: ${baseUrl}\n\n${bodyText}`;
-  return digest.slice(0, maxChars);
+  return buildHtmlDigest(html, baseUrl, resolveHttpUrl, maxChars);
 }
 
 function extractStringField(value, ...nestedKeys) {
   if (typeof value === 'string') return value.trim();
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      const extracted = extractStringField(entry, ...nestedKeys);
+      if (extracted) return extracted;
+    }
+    return '';
+  }
   if (value && typeof value === 'object') {
     for (const key of nestedKeys) {
       if (typeof value[key] === 'string' && value[key].trim()) {
         return value[key].trim();
+      }
+      if (Array.isArray(value[key])) {
+        const extracted = extractStringField(value[key]);
+        if (extracted) return extracted;
       }
     }
   }
@@ -272,9 +347,150 @@ export function parseJsonJobs(jsonData, baseUrl) {
     .filter(Boolean);
 }
 
+/**
+ * Performs an HTTP(S) request pinned strictly to the pre-validated IP address
+ * to eliminate DNS rebinding (TOCTOU) SSRF while preserving TLS SNI & Host verification.
+ */
+export function pinnedHttpRequest(
+  url,
+  pinnedAddress,
+  pinnedFamily,
+  { timeoutMs = 20_000, maxBytes = DEFAULT_MAX_FETCH_BYTES } = {}
+) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url);
+    const isHttps = parsed.protocol === 'https:';
+    const transport = isHttps ? https : http;
+    const rawHost = parsed.hostname.replace(/^\[|\]$/g, '');
+    let settled = false;
+
+    const finish = (err, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(value);
+    };
+
+    const reqOptions = {
+      protocol: parsed.protocol,
+      hostname: rawHost,
+      port: parsed.port || undefined,
+      path: `${parsed.pathname}${parsed.search}`,
+      method: 'GET',
+      headers: FETCH_HEADERS,
+      lookup: (_hostname, opts, cb) => {
+        if (typeof opts === 'function') {
+          opts(null, pinnedAddress, pinnedFamily);
+          return;
+        }
+        if (opts && opts.all) {
+          cb(null, [{ address: pinnedAddress, family: pinnedFamily }]);
+          return;
+        }
+        cb(null, pinnedAddress, pinnedFamily);
+      },
+      ...(isHttps && !net.isIP(rawHost) ? { servername: rawHost } : {}),
+    };
+
+    const req = transport.request(reqOptions, (res) => {
+      const status = res.statusCode || 0;
+      const statusText = res.statusMessage || '';
+      const locationHeader = Array.isArray(res.headers.location)
+        ? res.headers.location[0]
+        : res.headers.location;
+      const contentType = String(res.headers['content-type'] || '').toLowerCase();
+
+      if (status >= 300 && status < 400) {
+        res.resume();
+        res.destroy();
+        finish(null, { status, statusText, location: locationHeader || '', contentType, text: '' });
+        return;
+      }
+
+      if (status < 200 || status >= 300) {
+        res.resume();
+        res.destroy();
+        finish(new Error(`HTTP ${status} ${statusText}`.trim()));
+        return;
+      }
+
+      const declaredLen = Number(res.headers['content-length'] || 0);
+      if (declaredLen > maxBytes) {
+        res.destroy();
+        finish(
+          new Error(`Respons halaman terlalu besar (melebihi batas ${Math.round(maxBytes / 1024)} KB).`)
+        );
+        return;
+      }
+
+      const encoding = String(res.headers['content-encoding'] || '').toLowerCase().trim();
+      let stream = res;
+      if (encoding === 'gzip' || encoding === 'x-gzip') {
+        stream = res.pipe(zlib.createGunzip());
+      } else if (encoding === 'deflate') {
+        stream = res.pipe(zlib.createInflate());
+      } else if (encoding === 'br') {
+        stream = res.pipe(zlib.createBrotliDecompress());
+      }
+
+      const chunks = [];
+      let rawBytes = 0;
+      let decodedBytes = 0;
+
+      res.on('data', (chunk) => {
+        rawBytes += chunk.byteLength;
+        if (rawBytes > maxBytes) {
+          res.destroy();
+          if (stream !== res) stream.destroy();
+          finish(
+            new Error(`Respons halaman terlalu besar (melebihi batas ${Math.round(maxBytes / 1024)} KB).`)
+          );
+        }
+      });
+
+      stream.on('data', (chunk) => {
+        decodedBytes += chunk.byteLength;
+        if (decodedBytes > maxBytes) {
+          res.destroy();
+          if (stream !== res) stream.destroy();
+          finish(
+            new Error(`Respons halaman terlalu besar (melebihi batas ${Math.round(maxBytes / 1024)} KB).`)
+          );
+          return;
+        }
+        chunks.push(Buffer.from(chunk));
+      });
+
+      stream.on('error', (err) => {
+        res.destroy();
+        finish(err);
+      });
+
+      stream.on('end', () => {
+        finish(null, {
+          status,
+          statusText,
+          location: '',
+          contentType,
+          text: Buffer.concat(chunks).toString('utf8'),
+        });
+      });
+    });
+
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`Timeout mengambil halaman (${Math.round(timeoutMs / 1000)}s).`));
+    }, timeoutMs);
+
+    req.on('error', (err) => finish(err));
+    req.end();
+  });
+}
+
 async function readResponseTextWithLimit(response, maxBytes = DEFAULT_MAX_FETCH_BYTES) {
   const declaredLen = Number(response.headers?.get?.('content-length') || 0);
   if (declaredLen > maxBytes) {
+    await response.body?.cancel?.().catch(() => {});
     throw new Error(`Respons halaman terlalu besar (melebihi batas ${Math.round(maxBytes / 1024)} KB).`);
   }
 
@@ -309,10 +525,36 @@ async function fetchWithTimeout(
   { timeoutMs = 20_000, maxBytes = DEFAULT_MAX_FETCH_BYTES, skipSafetyCheck = false } = {}
 ) {
   let currentUrl = url;
+  const usePinnedTransport = !skipSafetyCheck && globalThis.fetch === NATIVE_FETCH;
 
   for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
+    let validated = null;
     if (!skipSafetyCheck) {
-      currentUrl = await assertSafePublicUrl(currentUrl);
+      validated = await resolveAndValidatePublicUrl(currentUrl);
+      currentUrl = validated.url;
+    }
+
+    if (usePinnedTransport && validated) {
+      const res = await pinnedHttpRequest(currentUrl, validated.address, validated.family, {
+        timeoutMs,
+        maxBytes,
+      });
+
+      if (res.status >= 300 && res.status < 400) {
+        if (!res.location) {
+          throw new Error(`HTTP ${res.status} redirect tanpa header Location.`);
+        }
+        if (redirects === MAX_REDIRECTS) {
+          throw new Error(`Terlalu banyak redirect (maksimal ${MAX_REDIRECTS}).`);
+        }
+        currentUrl = resolveHttpUrl(res.location, currentUrl);
+        if (!currentUrl) {
+          throw new Error('Redirect mengarah ke URL non-HTTP yang tidak diizinkan.');
+        }
+        continue;
+      }
+
+      return { text: res.text, contentType: res.contentType, finalUrl: currentUrl };
     }
 
     const controller = new AbortController();
@@ -327,6 +569,7 @@ async function fetchWithTimeout(
 
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get('location');
+        await response.body?.cancel?.().catch(() => {});
         if (!location) {
           throw new Error(`HTTP ${response.status} redirect tanpa header Location.`);
         }
@@ -341,7 +584,8 @@ async function fetchWithTimeout(
       }
 
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status} ${response.statusText}`);
+        await response.body?.cancel?.().catch(() => {});
+        throw new Error(`HTTP ${response.status} ${response.statusText}`.trim());
       }
 
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
@@ -410,20 +654,25 @@ export async function scrapeJobsFromSource(
     try {
       const feed = await rssParser.parseString(text);
       const jobs = (feed.items || []).slice(0, structuredCap).map((item) => {
-        const candidateUrl =
-          typeof item.link === 'string' && item.link.trim()
-            ? item.link.trim()
-            : typeof item.guid === 'string' && /^https?:\/\//i.test(item.guid.trim())
-            ? item.guid.trim()
-            : '';
+        const rawLink = extractStringField(item.link, 'href', '$');
+        const rawGuid = extractStringField(item.guid, '_');
+        const candidateUrl = rawLink || (/^https?:\/\//i.test(rawGuid) ? rawGuid : '');
+        const title = extractStringField(item.title, '_', 'name') || 'Untitled Role';
+        const company =
+          extractStringField(item.creator, 'name', '_') ||
+          extractStringField(item.author, 'name', '_') ||
+          extractStringField(feed.title, '_');
+        const rawDesc =
+          extractStringField(item['content:encoded'], '_') ||
+          extractStringField(item.content, '_') ||
+          extractStringField(item.contentSnippet, '_') ||
+          extractStringField(item.summary, '_');
         return {
-          title: (item.title || 'Untitled Role').trim(),
-          company: (item.creator || item.author || feed.title || '').trim(),
+          title,
+          company,
           location: '',
           url: resolveHttpUrl(candidateUrl, finalUrl) || finalUrl,
-          description: stripHtml(
-            item['content:encoded'] || item.content || item.contentSnippet || item.summary || ''
-          ).slice(0, 6_000),
+          description: stripHtml(rawDesc).slice(0, 6_000),
         };
       });
       return { sourceType: 'rss', finalUrl, jobs };
@@ -439,16 +688,32 @@ export async function scrapeJobsFromSource(
     trimmed.startsWith('[');
 
   if (looksLikeJson) {
+    let parsed;
+    let jsonValid = false;
     try {
-      const parsed = JSON.parse(text);
-      const jobs = parseJsonJobs(parsed, finalUrl).slice(0, structuredCap);
-      return { sourceType: 'json', finalUrl, jobs };
+      parsed = JSON.parse(text);
+      jsonValid = true;
     } catch {
       // Fall through to HTML parsing if JSON parse fails
     }
+
+    if (jsonValid) {
+      const jobs = parseJsonJobs(parsed, finalUrl).slice(0, structuredCap);
+      if (jobs.length === 0 && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const apiErr =
+          extractStringField(parsed.error, 'message', 'detail') ||
+          (parsed.ok === false || parsed.status === 'error'
+            ? extractStringField(parsed.message, 'text') || 'Respons API menandakan error'
+            : '');
+        if (apiErr) {
+          throw new Error(`JSON API error: ${apiErr.slice(0, 200)}`);
+        }
+      }
+      return { sourceType: 'json', finalUrl, jobs };
+    }
   }
 
-  // 3. Regular HTML Career Page / Job Board -> Cheerio digest + Gemini structured extraction
+  // 3. Regular HTML Career Page / Job Board -> Linear HTML digest + Gemini structured extraction
   const digest = extractHtmlDigest(text, finalUrl);
   if (typeof extractJobsWithAi !== 'function') {
     return { sourceType: 'html', finalUrl, jobs: [] };

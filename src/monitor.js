@@ -122,10 +122,10 @@ export async function checkUserJobs(
       const finalUrl = scraped.finalUrl || source.url;
       const normalizedSourceUrl = normalizeUrlForCompare(source.url);
       const normalizedFinalUrl = normalizeUrlForCompare(finalUrl);
-      let evaluatedForSource = 0;
+      let attemptsForSource = 0;
 
       for (const job of scraped.jobs || []) {
-        if (evaluatedForSource >= maxJobsPerSource) {
+        if (attemptsForSource >= maxJobsPerSource) {
           break;
         }
 
@@ -169,6 +169,7 @@ export async function checkUserJobs(
         }
 
         let evaluation;
+        attemptsForSource += 1;
         try {
           evaluation = await matcher.evaluateMatch(
             user.cv_text,
@@ -186,7 +187,6 @@ export async function checkUserJobs(
           continue;
         }
 
-        evaluatedForSource += 1;
         summary.newJobsEvaluated += 1;
 
         if (evaluation.isMatch) {
@@ -308,7 +308,7 @@ export async function checkDueBackups({
   try {
     for (const user of db.getUsersDueWeeklyBackup(backupDays, nowIso)) {
       try {
-        const apps = db.listApplications(user.chat_id, null, 10_000, 0);
+        const apps = db.listApplications(user.chat_id, null, 50_000, 0);
         if (apps.length === 0) continue;
         await sendBackup(user.chat_id, apps, nowIso);
         db.markUserBackupSent(user.chat_id, nowIso);

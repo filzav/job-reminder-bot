@@ -11,9 +11,12 @@ const APPLICATION_CSV_HEADERS = [
   'updated_at',
 ];
 
+const MAX_CSV_IMPORT_ROWS = 5_000;
+
 function neutralizeCsvFormula(str) {
-  // Prevent spreadsheet formula injection (DDE) in Excel / LibreOffice / Google Sheets
-  if (/^[=+\-@\t\r]/.test(str)) {
+  // Prevent spreadsheet formula injection (DDE) in Excel / LibreOffice / Google Sheets,
+  // including cells with leading whitespace before formula characters.
+  if (/^\s*[=+\-@\t\r]/.test(str)) {
     return `'${str}`;
   }
   return str;
@@ -41,7 +44,7 @@ export function serializeApplicationsCsv(applications) {
 function stripFormulaGuard(value) {
   // Reverse leading quote inserted during export only for formula-like prefixes
   const str = String(value ?? '');
-  if (/^'[=+\-@\t\r]/.test(str)) {
+  if (/^'\s*[=+\-@\t\r]/.test(str)) {
     return str.slice(1);
   }
   return str;
@@ -75,7 +78,7 @@ function parseCsvLine(line) {
     }
   }
   cells.push(current);
-  return cells.map((c) => stripFormulaGuard(c.trim()));
+  return cells.map((c) => stripFormulaGuard(c.trim()).trim());
 }
 
 function parseValidIso(raw) {
@@ -107,6 +110,9 @@ export function parseCsvRecords(csvText) {
   if (buffer.trim()) rawLines.push(buffer);
 
   if (rawLines.length === 0) return [];
+  if (rawLines.length > MAX_CSV_IMPORT_ROWS + 1) {
+    throw new Error(`File CSV terlalu besar (maksimal ${MAX_CSV_IMPORT_ROWS} baris per import).`);
+  }
   const headerCells = parseCsvLine(rawLines[0]).map((h) => h.toLowerCase());
   const looksLikeHeader =
     headerCells.includes('title') ||

@@ -3,7 +3,12 @@ import { checkUserJobs } from '../../monitor.js';
 import { assertSafePublicUrl } from '../../jobScraper.js';
 import { parseCsvRecords } from '../../csvUtils.js';
 import { MAX_CV_BYTES } from '../constants.js';
-import { buildMainMenuKeyboard, escapeHtml, truncate } from '../formatters.js';
+import {
+  buildMainMenuKeyboard,
+  escapeHtml,
+  joinLinesWithinLimit,
+  truncate,
+} from '../formatters.js';
 import {
   downloadTelegramFile,
   formatImportSummary,
@@ -41,7 +46,7 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
       lines.push(`<b>[${s.id}]</b> ${escapeHtml(s.url)}\n<i>${badge}${detail}</i>`);
     }
     lines.push('', '<i>Hapus dengan <code>/delurl &lt;id&gt;</code> · Tambah dengan <code>/addurl &lt;url&gt;</code></i>');
-    return ctx.reply(lines.join('\n'), {
+    return ctx.reply(joinLinesWithinLimit(lines), {
       parse_mode: 'HTML',
       disable_web_page_preview: true,
     });
@@ -252,16 +257,24 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
     const filename = doc.file_name || 'cv';
     const mimeType = doc.mime_type || '';
     const caption = String(ctx.message.caption || '').trim().toLowerCase();
-    const isCsvImport =
-      filename.toLowerCase().endsWith('.csv') ||
-      mimeType.toLowerCase() === 'text/csv' ||
-      caption.startsWith('/importapps');
+    const lowerName = filename.toLowerCase();
+    const lowerMime = mimeType.toLowerCase();
+    const hasCsvExtOrMime = lowerName.endsWith('.csv') || lowerMime === 'text/csv';
+    const hasPlainTextExt = lowerName.endsWith('.txt');
+    const wantsCsvByCaption = caption.startsWith('/importapps');
+    const isCsvImport = hasCsvExtOrMime || wantsCsvByCaption;
 
     if (doc.file_size && doc.file_size > MAX_CV_BYTES) {
       return ctx.reply('❌ Ukuran file terlalu besar (maksimal 10 MB).');
     }
 
     if (isCsvImport) {
+      if (wantsCsvByCaption && !hasCsvExtOrMime && !hasPlainTextExt && !lowerMime.startsWith('text/')) {
+        return ctx.reply(
+          '❌ File untuk <code>/importapps</code> harus berupa <b>.csv</b> atau teks biasa (bukan PDF/DOCX/biner).',
+          { parse_mode: 'HTML' }
+        );
+      }
       const statusMsg = await ctx.reply(
         `⏳ Mengimpor lamaran dari <b>${escapeHtml(truncate(filename, 120))}</b>...`,
         { parse_mode: 'HTML' }
@@ -396,9 +409,9 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
       `• Terakhir update: ${escapeHtml(user.cv_updated_at || '-')}`,
     ];
     if (user.cv_summary) {
-      lines.push('', '🧠 <b>Ringkasan Profil:</b>', escapeHtml(user.cv_summary));
+      lines.push('', '🧠 <b>Ringkasan Profil:</b>', escapeHtml(truncate(user.cv_summary, 2800)));
     }
-    await ctx.reply(lines.join('\n'), { parse_mode: 'HTML' });
+    await ctx.reply(joinLinesWithinLimit(lines), { parse_mode: 'HTML' });
   });
 
   bot.command('addurl', async (ctx) => {

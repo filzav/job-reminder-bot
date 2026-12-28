@@ -260,5 +260,51 @@ test('checkDueBackups: respects disable flags, empty accounts, interval pacing, 
   assert.deepEqual(res3, { sent: 1, errors: 0 });
   assert.equal(sentTo[2].chatId, 'u_ok');
 
+  // Corrupted non-ISO last_backup_at self-heals instead of stalling backups forever
+  db.db.prepare(`UPDATE users SET last_backup_at = 'not-a-date' WHERE chat_id = ?`).run('u_fail');
+  const res4 = await checkDueBackups({
+    db,
+    backupDays: 7,
+    nowIso: '2026-12-09T00:00:00.000Z',
+    sendBackup: async (chatId) => {
+      sentTo.push({ chatId, count: 1 });
+    },
+  });
+  assert.deepEqual(res4, { sent: 1, errors: 0 });
+  assert.equal(db.getUser('u_fail').last_backup_at, '2026-12-09T00:00:00.000Z');
+
+  // DB validation: empty title on createApplication, score clamp & NaN rejection on updateApplication
+  assert.throws(() => db.createApplication('u_ok', { title: '   ' }), /kosong/);
+  const existingApp = db.listApplications('u_ok', null, 1, 0)[0];
+  const clampedApp = db.updateApplication('u_ok', existingApp.id, { matchScore: 150 });
+  assert.equal(clampedApp.match_score, 100);
+  assert.throws(() => db.updateApplication('u_ok', existingApp.id, { matchScore: 'abc' }), /angka/);
+
+  // Monitor caps failed evaluation attempts at maxJobsPerSource
+  db.saveUserCv('u_cap', { text: 'Senior QA Engineer CV with enough characters.', filename: 'cv.pdf' });
+  db.addJobSource('u_cap', 'https://cap.example.com/feed.rss');
+  let failCalls = 0;
+  await checkUserJobs('u_cap', {
+    db,
+    maxJobsPerSource: 2,
+    scraper: async () => ({
+      sourceType: 'rss',
+      finalUrl: 'https://cap.example.com/feed.rss',
+      jobs: Array.from({ length: 10 }, (_, idx) => ({
+        title: `Role ${idx}`,
+        url: `https://cap.example.com/j/${idx}`,
+        description: 'Long description '.repeat(20),
+      })),
+    }),
+    matcher: {
+      evaluateMatch: async () => {
+        failCalls += 1;
+        throw new Error('Transient error');
+      },
+    },
+    notify: async () => {},
+  });
+  assert.equal(failCalls, 2);
+
   db.close();
 });

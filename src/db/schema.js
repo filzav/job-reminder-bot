@@ -1,4 +1,4 @@
-export function addColumnIfMissing(db, table, column, definition) {
+function addColumnIfMissing(db, table, column, definition) {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all();
   const exists = cols.some((c) => c.name === column);
   if (!exists) {

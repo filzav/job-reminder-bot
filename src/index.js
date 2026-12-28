@@ -117,8 +117,8 @@ async function main() {
       } catch (err) {
         console.warn('[Bot] Gagal mendaftarkan setMyCommands:', err.message);
       }
-      await runReminderCheck();
-      await runBackupCheck();
+      void runReminderCheck();
+      void runBackupCheck();
     })
     .catch((err) => {
       console.error('❌ Telegram bot error:', err.message);

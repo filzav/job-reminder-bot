@@ -530,6 +530,29 @@ test('link recommendations: fetchSingleJobPage, probeJobSource feed discovery, a
           headers: { 'content-type': 'text/html' },
         });
       }
+      if (s.includes('/blazor-spa')) {
+        return new Response(
+          '<html><head><title>JobMetasearch</title><script type="importmap">{"imports":{"./_framework/blazor.webassembly.js":"./x.js"}}</script></head><body><p>Loading... 0%</p></body></html>',
+          { status: 200, headers: { 'content-type': 'text/html' } }
+        );
+      }
+      if (s.includes('/jsonld-job')) {
+        return new Response(
+          `<html><head><script type="application/ld+json">${JSON.stringify({
+            '@context': 'https://schema.org',
+            '@type': 'JobPosting',
+            title: 'Staff QA Engineer',
+            hiringOrganization: { '@type': 'Organization', name: 'Global Tech' },
+            jobLocation: {
+              '@type': 'Place',
+              address: { addressLocality: 'Berlin', addressCountry: 'DE' },
+            },
+            description:
+              '<p>Lead Playwright and API test automation across distributed services with full visa sponsorship support.</p>',
+          })}</script></head><body><div id="root"></div></body></html>`,
+          { status: 200, headers: { 'content-type': 'text/html' } }
+        );
+      }
       if (s.includes('/board-with-rss')) {
         return new Response(
           `<html><head>
@@ -558,6 +581,19 @@ test('link recommendations: fetchSingleJobPage, probeJobSource feed discovery, a
       () => fetchSingleJobPage('https://acme.example/login-wall', { skipSafetyCheck: true }),
       /terlalu sedikit|login/
     );
+
+    await assert.rejects(
+      () => fetchSingleJobPage('https://acme.example/blazor-spa', { skipSafetyCheck: true }),
+      /JavaScript\/WebAssembly \(SPA\)/
+    );
+
+    const jsonLdPage = await fetchSingleJobPage('https://acme.example/jsonld-job', {
+      skipSafetyCheck: true,
+    });
+    assert.equal(jsonLdPage.title, 'Staff QA Engineer');
+    assert.equal(jsonLdPage.company, 'Global Tech');
+    assert.equal(jsonLdPage.location, 'Berlin, DE');
+    assert.match(jsonLdPage.content, /Playwright and API test automation/);
 
     const htmlProbe = await probeJobSource('https://acme.example/board-with-rss', {
       skipSafetyCheck: true,

@@ -578,6 +578,15 @@ test('E2E Telegram: instant link recommendation (/review + bare URL) and smart /
   assert.match(h.lastText(), /diganti ke RSS\/Atom Feed/);
   assert.equal(h.db.listJobSources('40')[0].url, 'https://93.184.216.34/feed.rss');
 
+  // /review with URL + pasted JD text works for client-side SPAs without scraping
+  await h.sendCommand(
+    40,
+    '/review https://93.184.216.34/job-detail/spa-1\nSenior QA Automation Engineer at Acme Berlin. Required: Playwright, TypeScript, CI/CD, API testing, visa sponsorship included.'
+  );
+  assert.match(h.lastText(), /Rekomendasi: Layak Apply!/);
+  const spaEdit = h.calls.filter((c) => c.method === 'editMessageText').pop();
+  assert.match(JSON.stringify(spaEdit.payload.reply_markup), /job-detail\/spa-1/);
+
   // Unreachable /addurl warns immediately
   await h.sendCommand(40, '/addurl https://93.184.216.34/blocked');
   assert.match(h.lastText(), /Peringatan tes awal.*HTTP 403/);

@@ -5,7 +5,12 @@ import https from 'node:https';
 import net from 'node:net';
 import zlib from 'node:zlib';
 import Parser from 'rss-parser';
-import { buildHtmlDigest, extractFeedLinks, stripHtml } from './htmlUtils.js';
+import {
+  buildHtmlDigest,
+  extractFeedLinks,
+  extractJsonLdJobPosting,
+  stripHtml,
+} from './htmlUtils.js';
 
 export { stripHtml };
 
@@ -656,6 +661,23 @@ export async function fetchSingleJobPage(
   }
 
   const isHtml = contentType.includes('html') || trimmed.startsWith('<');
+  if (isHtml) {
+    const ldJob = extractJsonLdJobPosting(text);
+    if (ldJob && ldJob.description.length >= 80) {
+      const extraParts = [
+        ldJob.employmentType ? `Tipe: ${ldJob.employmentType}` : '',
+        ldJob.description,
+      ].filter(Boolean);
+      return {
+        finalUrl,
+        title: ldJob.title,
+        company: ldJob.company,
+        location: ldJob.location,
+        content: extraParts.join('\n\n').slice(0, 12_000),
+      };
+    }
+  }
+
   const content = isHtml
     ? extractHtmlDigest(text, finalUrl, 12_000)
     : trimmed.slice(0, 12_000);
@@ -664,9 +686,21 @@ export async function fetchSingleJobPage(
   const pageTitle = titleMatch ? titleMatch[1].trim() : '';
   const bodyOnly = isHtml ? content.replace(/^Page Title:.*\nPage URL:.*\n*/i, '').trim() : content;
 
-  if (bodyOnly.length < 80) {
+  const looksLikeClientSpa =
+    isHtml &&
+    (/blazor\.webassembly|_framework\/dotnet|<div\s+id=["'](?:root|app|__next)["'][^>]*>\s*<\/div>/i.test(
+      text
+    ) ||
+      /loading\.{0,3}\s*0%|enable javascript to run this app/i.test(bodyOnly));
+
+  if (bodyOnly.length < 80 || (looksLikeClientSpa && bodyOnly.length < 300)) {
+    if (looksLikeClientSpa) {
+      throw new Error(
+        'Halaman ini memakai JavaScript/WebAssembly (SPA) sehingga teks lowongannya tidak tersedia di HTML mentah. Copy-paste teks JD-nya dengan /review <teks JD> (atau /review <url> diikuti baris baru + teks JD).'
+      );
+    }
     throw new Error(
-      'Konten lowongan terlalu sedikit atau halaman memerlukan login/JavaScript (contoh: LinkedIn).'
+      'Konten lowongan terlalu sedikit atau halaman memerlukan login. Kamu bisa copy-paste teks JD-nya langsung dengan /review <teks JD>.'
     );
   }
 

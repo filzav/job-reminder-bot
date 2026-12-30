@@ -415,3 +415,87 @@ export function extractFeedLinks(html, baseUrl, resolveHttpUrl) {
 
   return found;
 }
+
+function collectJobPostings(node, out) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectJobPostings(item, out);
+    return;
+  }
+  const types = Array.isArray(node['@type']) ? node['@type'] : [node['@type']];
+  if (types.some((t) => String(t || '').toLowerCase() === 'jobposting')) {
+    out.push(node);
+    return;
+  }
+  if (Array.isArray(node['@graph'])) {
+    collectJobPostings(node['@graph'], out);
+  }
+}
+
+function formatJsonLdLocation(loc) {
+  if (!loc) return '';
+  if (typeof loc === 'string') return loc.trim();
+  if (Array.isArray(loc)) {
+    return loc.map(formatJsonLdLocation).filter(Boolean).join('; ');
+  }
+  if (typeof loc === 'object') {
+    const addr = loc.address;
+    if (typeof addr === 'string') return addr.trim();
+    if (addr && typeof addr === 'object') {
+      return [addr.addressLocality, addr.addressRegion, addr.addressCountry]
+        .filter((v) => typeof v === 'string' && v.trim())
+        .map((v) => v.trim())
+        .join(', ');
+    }
+    if (typeof loc.name === 'string') return loc.name.trim();
+  }
+  return '';
+}
+
+/**
+ * Extracts Schema.org JobPosting JSON-LD embedded in <script type="application/ld+json">
+ * tags so JS-heavy job boards that publish SEO structured data work without a browser.
+ */
+export function extractJsonLdJobPosting(html) {
+  const src = String(html || '');
+  const matches = src.matchAll(
+    /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi
+  );
+  const postings = [];
+
+  for (const match of matches) {
+    const rawJson = (match[1] || '').trim();
+    if (!rawJson) continue;
+    try {
+      const parsed = JSON.parse(rawJson);
+      collectJobPostings(parsed, postings);
+    } catch {
+      // Ignore malformed JSON-LD blocks
+    }
+  }
+
+  if (postings.length === 0) return null;
+  const jp = postings[0];
+  const title = typeof jp.title === 'string' ? jp.title.trim() : '';
+  const company =
+    typeof jp.hiringOrganization === 'string'
+      ? jp.hiringOrganization.trim()
+      : typeof jp.hiringOrganization?.name === 'string'
+      ? jp.hiringOrganization.name.trim()
+      : '';
+  const location =
+    formatJsonLdLocation(jp.jobLocation) ||
+    (String(jp.jobLocationType || '').toUpperCase() === 'TELECOMMUTE' ? 'Remote' : '');
+  const description = stripHtml(jp.description || '').slice(0, 10_000);
+
+  if (!title && description.length < 40) return null;
+  return {
+    title,
+    company,
+    location,
+    description,
+    employmentType: Array.isArray(jp.employmentType)
+      ? jp.employmentType.join(', ')
+      : String(jp.employmentType || '').trim(),
+  };
+}

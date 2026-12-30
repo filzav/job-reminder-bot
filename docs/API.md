@@ -34,7 +34,8 @@ Complete reference for environment variables, Telegram commands, inline callback
 ### Job Sources & Scanning
 | Command | Description |
 |---|---|
-| `/addurl <url>` | Adds a public `http(s)` RSS, JSON API, or HTML career page URL (SSRF-checked & deduplicated). |
+| `/addurl <url>` | Adds a public `http(s)` RSS, JSON API, or HTML career page URL (SSRF-checked & deduplicated), probes accessibility immediately, and offers a 1-tap swap if an RSS/Atom feed is discovered. |
+| `/review <url>` *(or paste a bare URL)* | Scrapes a single job posting link, evaluates it against your CV & `/prefs`, and returns a score, verdict (`Layak Apply` / `Pertimbangkan` / `Skip`), skill gaps, application tips, and quick Apply / Cover Letter buttons. |
 | `/listurl` | Lists monitored URLs, IDs, source type, and last error. |
 | `/delurl <id>` | Deletes a source (strict integer ID) and cascades its `seen_jobs`. |
 | `/check` | Immediately scans all registered sources for unseen matching jobs. |
@@ -89,6 +90,7 @@ All payloads stay within Telegram's 64-byte `callback_data` limit.
 | `appspage:<status\|all>:<page>` | Pagination buttons | Edits `/apps` message to show the requested page. |
 | `appdel:<appId>` | `Hapus` button | Displays delete confirmation prompt. |
 | `appdelconfirm:<appId>` | `Ya, Hapus` button | Deletes the application and clears any pending edit. |
+| `swapfeed:<sourceId>` | `/addurl` feed recommendation | Replaces the newly added HTML source with the discovered RSS/Atom feed URL (SSRF-revalidated, 30-min TTL). |
 | `nav:check` | Main menu button | Runs the `/check` job scan flow. |
 | `nav:sources` | Main menu button | Displays monitored URLs with health badges (`🟢`/`🟡`/`🔴`/`⚪`). |
 | `nav:filters` | Main menu button | Displays active keyword filters, AI preferences, and follow-up setting. |
@@ -127,9 +129,9 @@ When importing a `.csv` file:
 | `src/db/*` | `schema.js` (DDL, WAL, migrations, indexes), `users.js` (profile, prefs, backup schedule, stats), `sources.js` (sources & `seen_jobs`), `applications.js` (CRUD, dedup, batch, search), `reminders.js` (custom & follow-up reminders) |
 | `src/cvParser.js` | `parseCvBuffer(buffer, filename, mimeType)`, `normalizeText(text)` |
 | `src/csvUtils.js` | `serializeApplicationsCsv(apps)`, `parseCsvRecords(csvText)`, `parseBatchPipeLines(text)` |
-| `src/htmlUtils.js` | `stripHtml(html)`, `buildHtmlDigest(html, baseUrl, resolveHttpUrl, maxChars)` |
-| `src/jobScraper.js` | `scrapeJobsFromSource(url, opts)`, `fetchJobDetailText(url, maxChars, maxBytes)`, `assertSafePublicUrl(url, opts)`, `pinnedHttpRequest(url, ip, family, opts)`, `isBlockedIp(ip)`, `isBlockedHostname(host)`, `stripHtml(html)`, `resolveHttpUrl`, `normalizeUrlForCompare`, `buildJobKey`, `extractHtmlDigest`, `parseJsonJobs` |
-| `src/matcher.js` | `JobMatcher` (`summarizeCv`, `extractJobsFromPage`, `evaluateMatch`, `draftCoverLetter`), `GeminiQuotaExhaustedError`, `parseRetryDelayMs(err)` |
+| `src/htmlUtils.js` | `stripHtml(html)`, `buildHtmlDigest(html, baseUrl, resolveHttpUrl, maxChars)`, `extractFeedLinks(html, baseUrl, resolveHttpUrl)` |
+| `src/jobScraper.js` | `scrapeJobsFromSource(url, opts)`, `fetchSingleJobPage(url, opts)`, `probeJobSource(url, opts)`, `fetchJobDetailText(url, maxChars, maxBytes)`, `assertSafePublicUrl(url, opts)`, `pinnedHttpRequest(url, ip, family, opts)`, `isBlockedIp(ip)`, `isBlockedHostname(host)`, `stripHtml(html)`, `resolveHttpUrl`, `normalizeUrlForCompare`, `buildJobKey`, `extractHtmlDigest`, `parseJsonJobs` |
+| `src/matcher.js` | `JobMatcher` (`summarizeCv`, `extractJobsFromPage`, `evaluateMatch`, `reviewJobLink`, `draftCoverLetter`), `GeminiQuotaExhaustedError`, `parseRetryDelayMs(err)` |
 | `src/monitor.js` | `checkUserJobs(chatId, deps)`, `runScheduledCheckAllUsers(deps)`, `checkDueReminders(deps)`, `checkDueBackups(deps)`, `matchesKeywordFilters(job, inc, exc)` |
 | `src/bot.js` | `createTelegramBot({ token, db, matcher, config })` (`notifyUser`, `notifySourceError`, `notifyReminder`, `sendWeeklyBackup`), plus re-exports of `BOT_COMMANDS`, `APPLICATION_STATUSES`, `EDITABLE_FIELDS`, `normalizeApplicationStatus`, `normalizeApplicationEditField`, `parseReminderDateTime`, `formatMatchNotification`, `formatApplicationDetail`, `formatApplicationList` |
-| `src/bot/*` | `constants.js`, `formatters.js`, `helpers.js`, `handlers/core.js`, `handlers/applications.js`, `handlers/applications/{crud,editor,data,reminders,coverLetter}.js` |
+| `src/bot/*` | `constants.js`, `formatters.js`, `helpers.js`, `handlers/core.js`, `handlers/review.js`, `handlers/applications.js`, `handlers/applications/{crud,editor,data,reminders,coverLetter}.js` |

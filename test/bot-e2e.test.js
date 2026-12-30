@@ -13,7 +13,12 @@ import {
 } from '../src/bot/formatters.js';
 import { buildJobKey } from '../src/jobScraper.js';
 
-function createTestHarness({ allowedChatIds = new Set(), matcher = null } = {}) {
+function createTestHarness({
+  allowedChatIds = new Set(),
+  matcher = null,
+  probeSource = null,
+  fetchJobPage = null,
+} = {}) {
   const db = new BotDatabase(':memory:', 70);
   const calls = [];
   let nextMsgId = 100;
@@ -29,6 +34,17 @@ function createTestHarness({ allowedChatIds = new Set(), matcher = null } = {}) 
       matchingPoints: ['Playwright'],
       missingSkills: [],
     }),
+    reviewJobLink: async (_cv, page) => ({
+      title: page.title || 'Senior SDET',
+      company: 'Acme Tech',
+      location: 'Dublin, Ireland',
+      score: 88,
+      recommendation: 'apply',
+      summary: 'Kuat di QA automation dan visa sponsorship tersedia.',
+      matchingPoints: ['Playwright & TypeScript'],
+      missingSkills: ['Kubernetes'],
+      tips: ['Highlight framework automation di ringkasan CV'],
+    }),
     draftCoverLetter: async () => 'Dear Hiring Team, I bring 7 years of QA automation experience.',
   };
 
@@ -36,6 +52,8 @@ function createTestHarness({ allowedChatIds = new Set(), matcher = null } = {}) 
     token: '123456:TESTTOKEN',
     db,
     matcher: defaultMatcher,
+    ...(probeSource ? { probeSource } : {}),
+    ...(fetchJobPage ? { fetchJobPage } : {}),
     config: {
       checkIntervalMinutes: 30,
       maxJobsPerSource: 5,
@@ -479,4 +497,88 @@ test('UI formatters: timezone-aware formatCompactDate and wrapped filter chips',
   assert.ok(listMsg.length <= 4000);
   assert.equal((listMsg.match(/<b>/g) || []).length, (listMsg.match(/<\/b>/g) || []).length);
   assert.equal((listMsg.match(/<i>/g) || []).length, (listMsg.match(/<\/i>/g) || []).length);
+});
+
+test('E2E Telegram: instant link recommendation (/review + bare URL) and smart /addurl feed swap', async (t) => {
+  const h = createTestHarness({
+    fetchJobPage: async (url) => ({
+      finalUrl: url,
+      title: 'Senior SDET',
+      company: 'Acme Tech',
+      location: 'Dublin',
+      content: 'Senior SDET role with Playwright, TypeScript, and visa sponsorship.',
+    }),
+    probeSource: async (url) => {
+      if (url.includes('/careers')) {
+        return {
+          reachable: true,
+          sourceType: 'html',
+          finalUrl: url,
+          itemCount: null,
+          discoveredFeeds: [{ url: 'https://93.184.216.34/feed.rss', title: 'RSS', type: 'application/rss+xml' }],
+          error: null,
+        };
+      }
+      return {
+        reachable: false,
+        sourceType: null,
+        finalUrl: url,
+        itemCount: null,
+        discoveredFeeds: [],
+        error: 'HTTP 403 Forbidden',
+      };
+    },
+  });
+  t.after(h.cleanup);
+
+  // /review requires CV first & blocks SSRF
+  await h.sendCommand(40, '/review https://93.184.216.34/jobs/1');
+  assert.match(h.lastText(), /Upload CV kamu dulu/);
+
+  h.db.saveUserCv('40', { text: 'Senior QA Automation Engineer with Playwright and TypeScript.', filename: 'cv.pdf' });
+  await h.sendCommand(40, '/review http://127.0.0.1/secret');
+  assert.match(h.lastText(), /internal/);
+
+  // Pasting a bare URL directly in chat triggers instant review with verdict, tips, and Apply button
+  await h.sendCommand(40, 'https://93.184.216.34/jobs/sdet');
+  assert.match(h.lastText(), /Rekomendasi: Layak Apply!/);
+  assert.match(h.lastText(), /88\/100/);
+  assert.match(h.lastText(), /Tips Melamar/);
+
+  const reviewEdit = h.calls.filter((c) => c.method === 'editMessageText').pop();
+  const applyBtn = reviewEdit.payload.reply_markup.inline_keyboard
+    .flat()
+    .find((b) => b.callback_data?.startsWith('apply:'));
+  assert.ok(applyBtn, 'Expected Mark Applied button on review result');
+
+  // Tapping Mark Applied saves the reviewed job directly into applications
+  await h.sendCallback(40, applyBtn.callback_data);
+  assert.equal(h.db.countApplications('40'), 1);
+
+  // Re-reviewing the same URL shows Kelola (#1) instead of Tandai Applied
+  await h.sendCommand(40, '/review https://93.184.216.34/jobs/sdet');
+  const secondEdit = h.calls.filter((c) => c.method === 'editMessageText').pop();
+  assert.match(JSON.stringify(secondEdit.payload.reply_markup), /appview:1/);
+
+  // Active inline URL edit takes priority over bare URL auto-review
+  await h.sendCallback(40, 'apppick:1:url');
+  await h.sendCommand(40, 'https://93.184.216.34/jobs/updated-url');
+  assert.match(h.lastText(), /URL lamaran #1 diperbarui/);
+  assert.equal(h.db.getApplicationById('40', 1).url, 'https://93.184.216.34/jobs/updated-url');
+
+  // Smart /addurl probes site, recommends RSS feed, and swaps in 1 tap via swapfeed:<id>
+  await h.sendCommand(40, '/addurl https://93.184.216.34/careers');
+  assert.match(h.lastText(), /Rekomendasi:.*RSS\/Atom feed/);
+  const addCall = h.calls.filter((c) => c.method === 'sendMessage').pop();
+  const swapBtn = addCall.payload.reply_markup.inline_keyboard
+    .flat()
+    .find((b) => b.callback_data?.startsWith('swapfeed:'));
+  assert.ok(swapBtn, 'Expected swapfeed inline button');
+  await h.sendCallback(40, swapBtn.callback_data);
+  assert.match(h.lastText(), /diganti ke RSS\/Atom Feed/);
+  assert.equal(h.db.listJobSources('40')[0].url, 'https://93.184.216.34/feed.rss');
+
+  // Unreachable /addurl warns immediately
+  await h.sendCommand(40, '/addurl https://93.184.216.34/blocked');
+  assert.match(h.lastText(), /Peringatan tes awal.*HTTP 403/);
 });

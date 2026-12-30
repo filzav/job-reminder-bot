@@ -25,11 +25,12 @@ flowchart LR
 ## ✨ Key Features
 
 - **CV Parsing (`PDF`, `DOCX`, `TXT`, `MD`)** — upload your CV directly in Telegram with AI profile summary (`pdf-parse` + `mammoth`).
-- **Multi-Source Monitoring** — supports RSS/Atom feeds, JSON job APIs, and public HTML career pages with SSRF protection and streaming size limits.
+- **Multi-Source Monitoring & Smart Feed Discovery** — supports RSS/Atom feeds, JSON job APIs, and public HTML career pages with SSRF protection, instant `/addurl` accessibility checks, and 1-tap swap when an RSS/Atom feed is detected.
+- **Instant Link Recommendations (`/review` or paste URL)** — send any job posting URL directly in chat to get an AI match score, verdict (`Layak Apply` / `Pertimbangkan` / `Skip`), skill gaps, tailored application tips, and 1-tap Apply / Cover Letter buttons.
 - **Quota-Friendly AI Matching** — keyword pre-filters before Gemini, rate-limit pacing, retry/backoff on transient `429`/`503`, priority queue for interactive actions, and clean stop on daily quota exhaustion.
 - **Application Tracker** — one-tap **Mark Applied**, duplicate detection, paginated `/apps`, search, inline edit/status updates, delete confirmation, custom & auto follow-up reminders, formula-safe CSV import/export, and automatic weekly CSV backup to Telegram (`/autobackup`).
 - **On-Demand Cover Letters** — tap **Draft Cover Letter** on any match notification or tracked application.
-- **Hardened & Tested** — optional `ALLOWED_CHAT_IDS` allowlist, IP-pinned SSRF protection, prompt-injection delimiters, broken source error alerts, `setMyCommands` autocomplete, **0 production `npm audit` vulnerabilities**, **ESLint**, and **42 unit / integration / E2E tests**.
+- **Hardened & Tested** — optional `ALLOWED_CHAT_IDS` allowlist, IP-pinned SSRF protection, prompt-injection delimiters, broken source error alerts, `setMyCommands` autocomplete, **0 production `npm audit` vulnerabilities**, **ESLint**, and **44 unit / integration / E2E tests**.
 
 ## 🚀 Quick Start
 
@@ -75,7 +76,8 @@ job-matcher-bot/
 │       ├── formatters.js     # HTML escaping, date/tz utils, message & keyboard builders
 │       ├── helpers.js        # File download, safe edits, pending edit TTL, batch import
 │       └── handlers/
-│           ├── core.js       # CV, URL, filter, prefs, threshold, status, /check
+│           ├── core.js       # CV, smart /addurl probe, filter, prefs, threshold, status, /check
+│           ├── review.js     # /review & bare-URL instant AI recommendation handler
 │           ├── applications.js # Application handler composer
 │           └── applications/
 │               ├── crud.js         # /apply, /apps, /searchapp, /app, /delapp, pagination
@@ -99,7 +101,8 @@ job-matcher-bot/
 | Command | Purpose |
 |---|---|
 | *(Upload PDF/DOCX/TXT)* | Upload & parse your CV |
-| `/addurl <url>` | Add an RSS, JSON API, or HTML career page URL |
+| `/addurl <url>` | Add an RSS, JSON API, or HTML career page URL (with instant probe & feed suggestion) |
+| `/review <url>` *(or paste URL)* | Get instant AI match verdict, skill gaps & tips for a single job link |
 | `/filterinclude <kw1, kw2>` | Pre-filter jobs before calling Gemini |
 | `/check` | Scan sources and notify matching roles immediately |
 | `/apps [status]` | Browse tracked applications with pagination & status filters |

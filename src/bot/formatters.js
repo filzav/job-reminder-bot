@@ -208,6 +208,60 @@ export function formatMatchNotification(job, evaluation, source) {
   return joinLinesWithinLimit(lines, MAX_TELEGRAM_MSG_LEN);
 }
 
+const RECOMMENDATION_META = {
+  apply: { emoji: '🔥', label: 'Layak Apply!' },
+  consider: { emoji: '🤔', label: 'Pertimbangkan Dulu' },
+  skip: { emoji: '⏭️', label: 'Skip / Kurang Cocok' },
+};
+
+export function formatJobReview(review, url, threshold = 70) {
+  const verdict = RECOMMENDATION_META[review.recommendation] || RECOMMENDATION_META.consider;
+  const bar = formatScoreBar(review.score);
+  const metaParts = [];
+  if (review.company) metaParts.push(escapeHtmlBounded(review.company, 100, 180));
+  if (review.location) metaParts.push(escapeHtmlBounded(review.location, 80, 140));
+  let hostLabel;
+  try {
+    hostLabel = new URL(url).hostname;
+  } catch {
+    hostLabel = '';
+  }
+
+  const lines = [
+    `${verdict.emoji} <b>Rekomendasi: ${verdict.label}</b>`,
+    `💼 <b>${escapeHtmlBounded(review.title, 200, 320)}</b>`,
+    metaParts.length > 0 ? metaParts.join(' · ') : '',
+    `<code>${bar}</code> <b>${review.score}/100</b> (target ≥${threshold})${hostLabel ? ` · ${escapeHtmlBounded(hostLabel, 60, 100)}` : ''}`,
+  ].filter(Boolean);
+
+  if (review.summary) {
+    lines.push('', `<blockquote>${escapeHtmlBounded(review.summary, 900, 1200)}</blockquote>`);
+  }
+
+  if (review.matchingPoints?.length > 0) {
+    lines.push('', '<b>Cocok dengan CV:</b>');
+    for (const point of review.matchingPoints.slice(0, 3)) {
+      lines.push(`• ${escapeHtmlBounded(point, 300, 400)}`);
+    }
+  }
+
+  if (review.missingSkills?.length > 0) {
+    lines.push('', '<b>Gap / Perlu Diperhatikan:</b>');
+    for (const skill of review.missingSkills.slice(0, 3)) {
+      lines.push(`• ${escapeHtmlBounded(skill, 300, 400)}`);
+    }
+  }
+
+  if (review.tips?.length > 0) {
+    lines.push('', '<b>💡 Tips Melamar / Tailor CV:</b>');
+    for (const tip of review.tips.slice(0, 3)) {
+      lines.push(`• ${escapeHtmlBounded(tip, 300, 400)}`);
+    }
+  }
+
+  return joinLinesWithinLimit(lines, MAX_TELEGRAM_MSG_LEN);
+}
+
 export function formatApplicationDetail(app, offsetHours = 7) {
   const meta = APPLICATION_STATUSES[app.status] || { label: app.status, emoji: '📌' };
   const subtitle = [

@@ -5,7 +5,7 @@ import https from 'node:https';
 import net from 'node:net';
 import zlib from 'node:zlib';
 import Parser from 'rss-parser';
-import { buildHtmlDigest, stripHtml } from './htmlUtils.js';
+import { buildHtmlDigest, extractFeedLinks, stripHtml } from './htmlUtils.js';
 
 export { stripHtml };
 
@@ -613,6 +613,165 @@ export async function fetchJobDetailText(
     return text.slice(0, maxChars);
   } catch {
     return '';
+  }
+}
+
+/**
+ * Fetches and extracts readable content from a single job posting link for instant AI review.
+ */
+export async function fetchSingleJobPage(
+  jobUrl,
+  { timeoutMs = 15_000, maxBytes = DEFAULT_MAX_FETCH_BYTES, skipSafetyCheck = false } = {}
+) {
+  const { text, contentType, finalUrl } = await fetchWithTimeout(jobUrl, {
+    timeoutMs,
+    maxBytes,
+    skipSafetyCheck,
+  });
+  const trimmed = text.trim();
+
+  if (contentType.includes('application/json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text);
+      const jobs = parseJsonJobs(Array.isArray(parsed) ? parsed : [parsed], finalUrl);
+      if (jobs.length > 0) {
+        return {
+          finalUrl,
+          title: jobs[0].title,
+          company: jobs[0].company,
+          location: jobs[0].location,
+          content: jobs[0].description || JSON.stringify(parsed).slice(0, 8_000),
+        };
+      }
+      return {
+        finalUrl,
+        title: '',
+        company: '',
+        location: '',
+        content: JSON.stringify(parsed).slice(0, 10_000),
+      };
+    } catch {
+      // Fall through to HTML/text parsing
+    }
+  }
+
+  const isHtml = contentType.includes('html') || trimmed.startsWith('<');
+  const content = isHtml
+    ? extractHtmlDigest(text, finalUrl, 12_000)
+    : trimmed.slice(0, 12_000);
+
+  const titleMatch = isHtml ? content.match(/^Page Title:\s*(.+)$/m) : null;
+  const pageTitle = titleMatch ? titleMatch[1].trim() : '';
+  const bodyOnly = isHtml ? content.replace(/^Page Title:.*\nPage URL:.*\n*/i, '').trim() : content;
+
+  if (bodyOnly.length < 80) {
+    throw new Error(
+      'Konten lowongan terlalu sedikit atau halaman memerlukan login/JavaScript (contoh: LinkedIn).'
+    );
+  }
+
+  return {
+    finalUrl,
+    title: pageTitle,
+    company: '',
+    location: '',
+    content,
+  };
+}
+
+/**
+ * Probes a newly added job source URL to detect RSS/JSON/HTML type, discover alternate
+ * RSS/Atom feeds, or warn immediately if the site blocks bots.
+ */
+export async function probeJobSource(
+  sourceUrl,
+  { timeoutMs = 8_000, maxBytes = DEFAULT_MAX_FETCH_BYTES, skipSafetyCheck = false } = {}
+) {
+  try {
+    const { text, contentType, finalUrl } = await fetchWithTimeout(sourceUrl, {
+      timeoutMs,
+      maxBytes,
+      skipSafetyCheck,
+    });
+    const trimmed = text.trim();
+
+    const looksLikeHtmlDoc =
+      contentType.includes('text/html') ||
+      contentType.includes('application/xhtml+xml') ||
+      /<!doctype\s+html/i.test(trimmed.slice(0, 500)) ||
+      /<html[\s>]/i.test(trimmed.slice(0, 500));
+
+    const looksLikeFeed =
+      !looksLikeHtmlDoc &&
+      (contentType.includes('rss') ||
+        contentType.includes('atom') ||
+        contentType.includes('xml') ||
+        /^<\?xml/i.test(trimmed) ||
+        /^<rss[\s>]/i.test(trimmed) ||
+        /^<feed[\s>]/i.test(trimmed));
+
+    if (looksLikeFeed) {
+      try {
+        const feed = await rssParser.parseString(text);
+        return {
+          reachable: true,
+          sourceType: 'rss',
+          finalUrl,
+          itemCount: (feed.items || []).length,
+          discoveredFeeds: [],
+          error: null,
+        };
+      } catch {
+        // Fall through
+      }
+    }
+
+    const looksLikeJson =
+      contentType.includes('application/json') ||
+      trimmed.startsWith('{') ||
+      trimmed.startsWith('[');
+
+    if (looksLikeJson) {
+      try {
+        const parsed = JSON.parse(text);
+        const jobs = parseJsonJobs(parsed, finalUrl);
+        return {
+          reachable: true,
+          sourceType: 'json',
+          finalUrl,
+          itemCount: jobs.length,
+          discoveredFeeds: [],
+          error: null,
+        };
+      } catch {
+        // Fall through
+      }
+    }
+
+    const normalizedSource = normalizeUrlForCompare(sourceUrl);
+    const normalizedFinal = normalizeUrlForCompare(finalUrl);
+    const discoveredFeeds = extractFeedLinks(text, finalUrl, resolveHttpUrl).filter((f) => {
+      const norm = normalizeUrlForCompare(f.url);
+      return norm && norm !== normalizedSource && norm !== normalizedFinal;
+    });
+
+    return {
+      reachable: true,
+      sourceType: 'html',
+      finalUrl,
+      itemCount: null,
+      discoveredFeeds,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      reachable: false,
+      sourceType: null,
+      finalUrl: sourceUrl,
+      itemCount: null,
+      discoveredFeeds: [],
+      error: err?.message || String(err),
+    };
   }
 }
 

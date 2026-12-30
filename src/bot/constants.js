@@ -6,6 +6,7 @@ export const PENDING_EDIT_TTL_MS = 15 * 60_000;
 export const BOT_COMMANDS = [
   { command: 'start', description: 'Mulai & panduan singkat bot' },
   { command: 'check', description: 'Scan & cocokkan lowongan sekarang' },
+  { command: 'review', description: 'Analisis & rekomendasi 1 link lowongan' },
   { command: 'status', description: 'Status & statistik bot' },
   { command: 'cv', description: 'Lihat ringkasan CV tersimpan' },
   { command: 'addurl', description: 'Tambah URL job board / RSS / API' },

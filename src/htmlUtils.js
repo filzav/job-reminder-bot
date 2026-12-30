@@ -64,11 +64,11 @@ function findTagEnd(src, start) {
   return -1;
 }
 
-function extractHrefAttr(tagBody) {
+function extractTagAttr(tagBody, targetAttr) {
   // Scan attributes linearly without catastrophic regex backtracking
   let i = 0;
   const len = tagBody.length;
-  // Skip tag name ("a")
+  // Skip tag name
   while (i < len && !/\s/.test(tagBody[i])) i += 1;
 
   while (i < len) {
@@ -98,7 +98,7 @@ function extractHrefAttr(tagBody) {
       }
     }
 
-    if (name === 'href') {
+    if (name === targetAttr) {
       return decodeHtmlEntities(value).trim();
     }
   }
@@ -336,7 +336,7 @@ export function buildHtmlDigest(html, baseUrl, resolveHttpUrl, maxChars = 18_000
     if (name === 'a') {
       if (!isClose && !isSelfClose) {
         flushAnchor();
-        const rawHref = extractHrefAttr(body);
+        const rawHref = extractTagAttr(body, 'href');
         const resolved = rawHref ? resolveHttpUrl(rawHref, baseUrl) : '';
         activeAnchorHref = resolved;
         anchorParts = [];
@@ -363,4 +363,55 @@ export function buildHtmlDigest(html, baseUrl, resolveHttpUrl, maxChars = 18_000
 
   const digest = `Page Title: ${title}\nPage URL: ${baseUrl}\n\n${bodyText}`;
   return digest.slice(0, maxChars);
+}
+
+/**
+ * Extracts <link rel="alternate" type="application/rss+xml|atom+xml"> feed URLs in O(N).
+ */
+export function extractFeedLinks(html, baseUrl, resolveHttpUrl) {
+  const src = String(html || '');
+  const found = [];
+  const seen = new Set();
+  let i = 0;
+
+  while (i < src.length) {
+    const lt = src.indexOf('<', i);
+    if (lt === -1) break;
+
+    if (src.startsWith('<!--', lt)) {
+      const end = src.indexOf('-->', lt + 4);
+      i = end === -1 ? src.length : end + 3;
+      continue;
+    }
+
+    const gt = findTagEnd(src, lt + 1);
+    if (gt === -1) break;
+
+    const body = src.slice(lt + 1, gt);
+    const { name, isClose } = parseTagHeader(body);
+    i = gt + 1;
+
+    if (isClose || name !== 'link') continue;
+    const rel = extractTagAttr(body, 'rel').toLowerCase().split(/\s+/);
+    if (!rel.includes('alternate')) continue;
+
+    const type = extractTagAttr(body, 'type').toLowerCase();
+    if (!type.includes('rss') && !type.includes('atom') && !type.includes('feed+json')) {
+      continue;
+    }
+
+    const rawHref = extractTagAttr(body, 'href');
+    const resolved = rawHref ? resolveHttpUrl(rawHref, baseUrl) : '';
+    if (resolved && !seen.has(resolved)) {
+      seen.add(resolved);
+      found.push({
+        url: resolved,
+        title: extractTagAttr(body, 'title'),
+        type,
+      });
+      if (found.length >= 3) break;
+    }
+  }
+
+  return found;
 }

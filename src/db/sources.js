@@ -45,6 +45,37 @@ export const sourceMethods = {
       .all(String(chatId));
   },
 
+  replaceJobSourceUrl(chatId, sourceId, newUrl, label = null) {
+    const id = String(chatId);
+    const sid = Number(sourceId);
+    const existing = this.db
+      .prepare(`SELECT * FROM job_sources WHERE chat_id = ? AND id = ?`)
+      .get(id, sid);
+    if (!existing) return { updated: false, reason: 'not_found' };
+
+    const cleanUrl = String(newUrl || '').trim().replace(/#.*$/, '');
+    const comparable = normalizeUrlForCompare(cleanUrl);
+    const duplicate = this.listJobSources(id).find(
+      (s) => s.id !== sid && normalizeUrlForCompare(s.url) === comparable
+    );
+    if (duplicate) {
+      return { updated: false, reason: 'duplicate', source: duplicate };
+    }
+
+    const nextLabel = label || new URL(cleanUrl).hostname;
+    this.db
+      .prepare(
+        `UPDATE job_sources
+         SET url = ?, label = ?, source_type = 'auto', last_error = NULL, consecutive_errors = 0, error_alerted = 0
+         WHERE chat_id = ? AND id = ?`
+      )
+      .run(cleanUrl, nextLabel, id, sid);
+    return {
+      updated: true,
+      source: this.db.prepare(`SELECT * FROM job_sources WHERE id = ?`).get(sid),
+    };
+  },
+
   removeJobSource(chatId, sourceId) {
     const id = String(chatId);
     const sid = Number(sourceId);

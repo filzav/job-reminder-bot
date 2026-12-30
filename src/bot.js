@@ -10,6 +10,7 @@ import {
 } from './bot/formatters.js';
 import { registerCoreHandlers } from './bot/handlers/core.js';
 import { registerApplicationHandlers } from './bot/handlers/applications.js';
+import { registerReviewHandlers } from './bot/handlers/review.js';
 
 export {
   APPLICATION_STATUSES,
@@ -25,7 +26,7 @@ export {
   parseReminderDateTime,
 } from './bot/formatters.js';
 
-export function createTelegramBot({ token, db, matcher, config }) {
+export function createTelegramBot({ token, db, matcher, config, probeSource, fetchJobPage }) {
   const bot = new Telegraf(token);
   const pendingEdits = new Map();
   const tzOffset = config.timezoneOffsetHours ?? 7;
@@ -150,8 +151,10 @@ export function createTelegramBot({ token, db, matcher, config }) {
     );
   };
 
-  registerCoreHandlers(bot, { db, matcher, config, notifyUser, notifySourceError });
+  registerCoreHandlers(bot, { db, matcher, config, notifyUser, notifySourceError, probeSource });
   registerApplicationHandlers(bot, { db, matcher, pendingEdits, tzOffset, config });
+  // Register after application handlers so interactive field edits take priority over bare URL auto-review
+  registerReviewHandlers(bot, { db, matcher, config, fetchJobPage });
 
   return { bot, notifyUser, notifySourceError, notifyReminder, sendWeeklyBackup };
 }

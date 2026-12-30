@@ -306,5 +306,20 @@ test('checkDueBackups: respects disable flags, empty accounts, interval pacing, 
   });
   assert.equal(failCalls, 2);
 
+  // replaceJobSourceUrl updates URL, resets error state, and blocks duplicates
+  const s1 = db.addJobSource('u_cap', 'https://board.example.com/jobs').source;
+  const s2 = db.addJobSource('u_cap', 'https://other.example.com/feed.rss').source;
+  db.updateSourceStatus(s1.id, { error: 'HTTP 520' });
+  const dupSwap = db.replaceJobSourceUrl('u_cap', s1.id, 'https://other.example.com/feed.rss/');
+  assert.equal(dupSwap.updated, false);
+  assert.equal(dupSwap.reason, 'duplicate');
+
+  const okSwap = db.replaceJobSourceUrl('u_cap', s1.id, 'https://board.example.com/feed.rss');
+  assert.equal(okSwap.updated, true);
+  assert.equal(okSwap.source.url, 'https://board.example.com/feed.rss');
+  assert.equal(okSwap.source.consecutive_errors, 0);
+  assert.equal(db.replaceJobSourceUrl('u_cap', 99999, 'https://x.example.com').reason, 'not_found');
+  assert.ok(s2.id > 0);
+
   db.close();
 });

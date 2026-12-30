@@ -12,17 +12,22 @@ flowchart LR
     subgraph BotApp["Job Matcher Bot (Node.js 22+)"]
         Entry --> BotCore["src/bot.js (Allowlist + Notifiers)"]
         BotCore --> CoreH["src/bot/handlers/core.js"]
+        BotCore --> ReviewH["src/bot/handlers/review.js"]
         BotCore --> AppH["src/bot/handlers/applications.js"]
         AppH --> AppSub["applications/{crud,editor,data,reminders,coverLetter}.js"]
         CoreH --> Formatters["src/bot/formatters.js & helpers.js"]
+        ReviewH --> Formatters
         AppSub --> Formatters
         CoreH --> CvParser["src/cvParser.js (PDF / DOCX / TXT)"]
         AppSub --> CsvUtils["src/csvUtils.js (RFC 4180 CSV)"]
 
         Entry -->|"Periodic Timers"| Monitor["src/monitor.js"]
         CoreH -->|"/check"| Monitor
-        Monitor --> Scraper["src/jobScraper.js (SSRF + Stream Cap)"]
+        CoreH -->|"/addurl probe"| Scraper["src/jobScraper.js (SSRF + Stream Cap)"]
+        ReviewH -->|"/review / paste URL"| Scraper
+        Monitor --> Scraper
         Monitor --> Matcher["src/matcher.js (Priority Queue + Retry)"]
+        ReviewH -->|"Link Review (Priority)"| Matcher
         AppSub -->|"Cover Letter (Priority)"| Matcher
         CoreH -->|"CV Summary (Priority)"| Matcher
 
@@ -30,6 +35,7 @@ flowchart LR
         DB --> DBSub["src/db/{schema,users,sources,applications,reminders}.js"]
         Monitor --> DB
         CoreH --> DB
+        ReviewH --> DB
         AppSub --> DB
     end
 

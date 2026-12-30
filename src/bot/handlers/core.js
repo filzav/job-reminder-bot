@@ -1,6 +1,7 @@
+import { Markup } from 'telegraf';
 import { parseCvBuffer, normalizeText } from '../../cvParser.js';
 import { checkUserJobs } from '../../monitor.js';
-import { assertSafePublicUrl } from '../../jobScraper.js';
+import { assertSafePublicUrl, probeJobSource } from '../../jobScraper.js';
 import { parseCsvRecords } from '../../csvUtils.js';
 import { MAX_CV_BYTES } from '../constants.js';
 import {
@@ -14,11 +15,18 @@ import {
   formatImportSummary,
   importBatchItems,
   isClearToken,
+  pruneExpiredPendingEdits,
   safeEditMessage,
   sendChatActionSafe,
 } from '../helpers.js';
 
-export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, notifySourceError }) {
+const FEED_SWAP_TTL_MS = 30 * 60_000;
+
+export function registerCoreHandlers(
+  bot,
+  { db, matcher, config, notifyUser, notifySourceError, probeSource = probeJobSource }
+) {
+  const pendingFeedSwaps = new Map();
   const sendSourcesView = async (ctx) => {
     const sources = db.listJobSources(ctx.chat.id);
     if (sources.length === 0) {
@@ -200,8 +208,9 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
         '',
         '<b>Mulai cepat:</b>',
         '1. Kirim file CV kamu (<b>PDF / DOCX / TXT</b>)',
-        '2. Tambah URL: <code>/addurl https://contoh.com/careers</code>',
-        `3. Tap <b>Scan Lowongan</b> — auto-scan tiap <b>${config.checkIntervalMinutes} menit</b>`,
+        '2. Tambah URL pantau: <code>/addurl https://contoh.com/careers</code>',
+        '3. Atau langsung <b>paste link 1 lowongan</b> (<code>/review &lt;url&gt;</code>) untuk rekomendasi instan',
+        `4. Tap <b>Scan Lowongan</b> — auto-scan tiap <b>${config.checkIntervalMinutes} menit</b>`,
       ].join('\n'),
       { parse_mode: 'HTML', reply_markup: buildMainMenuKeyboard() }
     );
@@ -223,6 +232,7 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
         '',
         '⚙️ <b>Kontrol, Filter & Preferensi</b>',
         '<code>/check</code> — Scan & cocokkan lowongan sekarang juga',
+        '<code>/review &lt;url&gt;</code> — Analisis & rekomendasi instan 1 link lowongan (atau langsung paste URL)',
         '<code>/threshold &lt;0-100&gt;</code> — Atur minimal skor kecocokan untuk notif',
         '<code>/filters</code> — Lihat filter keyword & preferensi saat ini',
         '<code>/filterinclude &lt;kw1, kw2&gt;</code> — Wajib ada salah satu keyword (hemat kuota Gemini)',
@@ -438,10 +448,104 @@ export function registerCoreHandlers(bot, { db, matcher, config, notifyUser, not
       );
     }
 
-    await ctx.reply(
-      `✅ <b>Sumber lowongan ditambahkan!</b>\nID: <code>${source.id}</code>\nURL: ${escapeHtml(source.url)}\n\nKetik <code>/check</code> untuk langsung scan sekarang.`,
-      { parse_mode: 'HTML', disable_web_page_preview: true }
-    );
+    await sendChatActionSafe(ctx, 'typing');
+    const probe = await probeSource(source.url, { maxBytes: config.maxFetchBytes });
+    const lines = [
+      `✅ <b>Sumber lowongan ditambahkan!</b>`,
+      `ID: <code>${source.id}</code>`,
+      `URL: ${escapeHtml(source.url)}`,
+      '',
+    ];
+    let replyMarkup;
+
+    if (!probe.reachable) {
+      lines.push(
+        `⚠️ <b>Peringatan tes awal:</b> URL gagal diakses (<code>${escapeHtml(truncate(probe.error, 180))}</code>).`,
+        `<i>Kemungkinan situs memblokir bot — coba ganti ke URL RSS/feed jika ada, atau hapus dengan <code>/delurl ${source.id}</code>.</i>`
+      );
+    } else if (probe.sourceType === 'rss') {
+      lines.push(
+        `🟢 Terdeteksi <b>RSS/Atom Feed</b> (${probe.itemCount} item) — stabil & hemat kuota Gemini!`
+      );
+    } else if (probe.sourceType === 'json') {
+      lines.push(
+        `🟢 Terdeteksi <b>JSON API</b> (${probe.itemCount} lowongan) — stabil & hemat kuota Gemini!`
+      );
+    } else if (probe.discoveredFeeds?.length > 0) {
+      const topFeed = probe.discoveredFeeds[0];
+      pruneExpiredPendingEdits(pendingFeedSwaps);
+      pendingFeedSwaps.set(`${ctx.chat.id}:${source.id}`, {
+        feedUrl: topFeed.url,
+        expiresAt: Date.now() + FEED_SWAP_TTL_MS,
+      });
+      lines.push(
+        '🟡 Terdeteksi halaman HTML biasa (ekstraksi pakai Gemini AI).',
+        '',
+        '💡 <b>Rekomendasi:</b> Situs ini menyediakan RSS/Atom feed yang lebih stabil & hemat kuota:',
+        `<code>${escapeHtml(truncate(topFeed.url, 300))}</code>`
+      );
+      replyMarkup = Markup.inlineKeyboard([
+        [Markup.button.callback('⚡ Ganti ke RSS Feed ini', `swapfeed:${source.id}`)],
+      ]).reply_markup;
+    } else {
+      lines.push(
+        '🟡 Terdeteksi halaman HTML biasa (ekstraksi pakai Gemini AI — pastikan <code>/filterinclude</code> aktif agar hemat kuota).'
+      );
+    }
+
+    lines.push('', 'Ketik <code>/check</code> untuk langsung scan sekarang.');
+    await ctx.reply(lines.join('\n'), {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+  });
+
+  bot.action(/^swapfeed:(\d+)$/, async (ctx) => {
+    const sourceId = Number.parseInt(ctx.match[1], 10);
+    const key = `${ctx.chat.id}:${sourceId}`;
+    pruneExpiredPendingEdits(pendingFeedSwaps);
+    const entry = pendingFeedSwaps.get(key);
+    if (!entry) {
+      return ctx.answerCbQuery('Saran feed sudah kadaluarsa. Tambahkan manual dengan /addurl.', {
+        show_alert: true,
+      });
+    }
+
+    let safeFeedUrl;
+    try {
+      safeFeedUrl = await assertSafePublicUrl(entry.feedUrl);
+    } catch (err) {
+      pendingFeedSwaps.delete(key);
+      return ctx.answerCbQuery(`URL feed tidak aman: ${err.message}`, { show_alert: true });
+    }
+
+    const res = db.replaceJobSourceUrl(ctx.chat.id, sourceId, safeFeedUrl);
+    pendingFeedSwaps.delete(key);
+
+    if (!res.updated) {
+      if (res.reason === 'duplicate') {
+        await ctx.answerCbQuery(`URL feed sudah terdaftar (#${res.source.id}).`);
+        return ctx.reply(
+          `ℹ️ Feed tersebut sudah ada di daftar kamu (ID: <code>${res.source.id}</code>). Kamu bisa hapus sumber HTML lama dengan <code>/delurl ${sourceId}</code>.`,
+          { parse_mode: 'HTML' }
+        );
+      }
+      return ctx.answerCbQuery('Sumber tidak ditemukan atau sudah dihapus.', { show_alert: true });
+    }
+
+    await ctx.answerCbQuery('✅ Diganti ke RSS Feed!');
+    try {
+      await ctx.editMessageText(
+        `✅ <b>Sumber ID <code>${sourceId}</code> diganti ke RSS/Atom Feed!</b>\nURL baru: ${escapeHtml(res.source.url)}\n\nKetik <code>/check</code> untuk langsung scan sekarang.`,
+        { parse_mode: 'HTML', disable_web_page_preview: true }
+      );
+    } catch {
+      await ctx.reply(
+        `✅ <b>Sumber ID <code>${sourceId}</code> diganti ke RSS/Atom Feed!</b>\nURL baru: ${escapeHtml(res.source.url)}`,
+        { parse_mode: 'HTML', disable_web_page_preview: true }
+      );
+    }
   });
 
   bot.command('listurl', (ctx) => sendSourcesView(ctx));
